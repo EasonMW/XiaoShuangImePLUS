@@ -40,7 +40,7 @@ public static class AiModelManager
     public static AiAssetsStatus GetStatus(string aiDir, string? preferredModelFileName = null)
     {
         string runtimePath = Path.Combine(aiDir, "llama.dll");
-        bool hasRuntime = File.Exists(runtimePath);
+        bool hasRuntime = IsRuntimeComplete(aiDir);
 
         string targetName = string.IsNullOrWhiteSpace(preferredModelFileName)
             ? DefaultModelFileName
@@ -109,7 +109,7 @@ public static class AiModelManager
         http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-PLUS/2.0");
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
 
-        if (!File.Exists(Path.Combine(aiDir, "llama.dll")))
+        if (!IsRuntimeComplete(aiDir))
         {
             onProgress?.Invoke(1, "正在下载 llama.cpp 推理引擎...");
             var rtRes = await DownloadRuntimeAsync(http, aiDir, pct =>
@@ -149,9 +149,7 @@ public static class AiModelManager
                     int extracted = 0;
                     foreach (var entry in archive.Entries)
                     {
-                        if (!entry.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!entry.Name.Equals("llama.dll", StringComparison.OrdinalIgnoreCase) &&
-                            !entry.Name.StartsWith("ggml", StringComparison.OrdinalIgnoreCase))
+                        if (string.IsNullOrEmpty(entry.Name) || !entry.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                             continue;
 
                         string dest = Path.Combine(aiDir, entry.Name);
@@ -159,10 +157,10 @@ public static class AiModelManager
                         extracted++;
                     }
 
-                    if (extracted > 0 && File.Exists(Path.Combine(aiDir, "llama.dll")))
+                    if (extracted > 0 && IsRuntimeComplete(aiDir))
                         return (true, null);
 
-                    lastError = "运行库压缩包中未找到 llama.dll。";
+                    lastError = "运行库压缩包中缺少必要 DLL（llama.dll / ggml.dll / libomp.dll）。";
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -246,4 +244,10 @@ public static class AiModelManager
         }
         onProgress?.Invoke(100);
     }
+
+    public static bool IsRuntimeComplete(string aiDir) =>
+        File.Exists(Path.Combine(aiDir, "llama.dll")) &&
+        File.Exists(Path.Combine(aiDir, "ggml.dll")) &&
+        File.Exists(Path.Combine(aiDir, "ggml-base.dll")) &&
+        File.Exists(Path.Combine(aiDir, "libomp.dll"));
 }

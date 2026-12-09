@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace ShuangpinIme.Core.Ai;
 
@@ -135,20 +136,35 @@ internal sealed unsafe class LlamaCppNative : IDisposable
             return false;
         }
 
-        // Preload companion ggml*.dll libraries from aiDir so llama.dll resolves dependencies cleanly
-        try
+        // Preload core runtime dependencies in exact dependency order (leave ggml-cpu-*.dll for ggml_backend_load_all_from_path)
+        nint ggmlHandle = 0;
+        string[] coreDeps = ["libomp.dll", "ggml-base.dll", "ggml.dll"];
+        foreach (string depName in coreDeps)
         {
-            foreach (string dep in Directory.GetFiles(aiDir, "ggml*.dll").OrderBy(f => f.EndsWith("ggml-base.dll", StringComparison.OrdinalIgnoreCase) ? 0 : 1))
+            string depPath = Path.Combine(aiDir, depName);
+            if (!File.Exists(depPath)) continue;
+            if (NativeLibrary.TryLoad(depPath, out nint depHandle))
             {
-                if (NativeLibrary.TryLoad(dep, out nint depHandle))
-                    _depHandles.Add(depHandle);
+                _depHandles.Add(depHandle);
+                if (depName.Equals("ggml.dll", StringComparison.OrdinalIgnoreCase))
+                    ggmlHandle = depHandle;
             }
         }
-        catch { }
+
+        // Register dynamic ggml CPU backends from ai/ directory
+        if (ggmlHandle != 0 && NativeLibrary.TryGetExport(ggmlHandle, "ggml_backend_load_all_from_path", out nint pLoadBackends))
+        {
+            var loadBackends = (delegate* unmanaged[Cdecl]<byte*, void>)pLoadBackends;
+            byte[] dirUtf8 = Encoding.UTF8.GetBytes(aiDir + '\0');
+            fixed (byte* pDir = dirUtf8)
+                loadBackends(pDir);
+        }
 
         if (!NativeLibrary.TryLoad(llamaPath, out _libHandle))
         {
-            LastError = "加载 llama.dll 失败（请确认已下载完整的 Windows x64 运行库）";
+            LastError = !File.Exists(Path.Combine(aiDir, "libomp.dll"))
+                ? "缺少 libomp.dll，请点击下方“重新检查 / 补齐 AI 组件”自动补齐"
+                : "加载 llama.dll 失败（请确认已安装 VC++ 运行库并补齐 AI 组件）";
             return false;
         }
 

@@ -25,7 +25,7 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
         _aiDir = aiDir;
     }
 
-    public bool IsRuntimeAvailable => File.Exists(Path.Combine(_aiDir, "llama.dll"));
+    public bool IsRuntimeAvailable => AiModelManager.IsRuntimeComplete(_aiDir);
     public bool IsLoaded { get { lock (_sync) return _model != 0 && _ctx != 0; } }
     public string? LoadedModelPath { get; private set; }
     public string? LastError { get; private set; }

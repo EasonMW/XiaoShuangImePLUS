@@ -298,10 +298,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
             DrawRoundedRect(g, Argb(255, 52, 65, 92), 1f * s, 0.5f, 0.5f, w - 1f, h - 1f, 0);
 
             // Brand badge ("双") + title in sidebar
-            FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
-            DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
-            DrawText(g, "小双输入法 PLUS", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            FillRoundedRect(g, Argb(255, 37, 99, 235), 14f * s, 20f * s, 30f * s, 30f * s, 8f * s);
+            DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(14f * s, 20f * s, 30f * s, 30f * s), StringAlignmentCenter, StringAlignmentCenter);
+            DrawText(g, "小双输入法 PLUS", fItemBold, Argb(255, 248, 250, 252), new RectF(50f * s, 18f * s, sideW - 54f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(50f * s, 38f * s, sideW - 54f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -631,7 +631,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
         string headline = _host.IsDownloadingAi
             ? (_host.AiDownloadStatusText ?? $"正在下载 ({_host.AiDownloadPercent}%)...")
-            : st.StatusText;
+            : (st.Status == AiRuntimeStatus.Error && !string.IsNullOrEmpty(st.LastError) ? st.LastError : st.StatusText);
         DrawText(g, headline, fBold, Argb(255, 245, 248, 255), new RectF(x + 80f * s, y + 13f * s, w - 94f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
 
         string rtInfo = assets.HasRuntime ? "llama.dll ✓" : "llama.dll 未装";
