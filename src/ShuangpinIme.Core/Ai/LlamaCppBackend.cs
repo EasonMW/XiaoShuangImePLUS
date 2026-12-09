@@ -1,0 +1,400 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ShuangpinIme.Core.Ai;
+
+/// <summary>
+/// In-process llama.cpp inference backend using Q4_K_M quantized GGUF models.
+/// Supports KV-cache prefix reuse for fast candidate reranking and streaming UTF-8 decoding for ghost text.
+/// </summary>
+public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
+{
+    private readonly string _aiDir;
+    private readonly Lock _sync = new();
+    private readonly LlamaCppNative _native = new();
+
+    private nint _model;
+    private nint _ctx;
+    private nint _vocab;
+    private int _vocabSize;
+    private int _ctxSize;
+    private float[]? _baseLogitsBuf;
+
+    public LlamaCppBackend(string aiDir)
+    {
+        _aiDir = aiDir;
+    }
+
+    public bool IsRuntimeAvailable => File.Exists(Path.Combine(_aiDir, "llama.dll"));
+    public bool IsLoaded { get { lock (_sync) return _model != 0 && _ctx != 0; } }
+    public string? LoadedModelPath { get; private set; }
+    public string? LastError { get; private set; }
+
+    public bool TryLoad(string modelPath, int threads, int contextSize = 512)
+    {
+        lock (_sync)
+        {
+            if (_model != 0 && _ctx != 0 &&
+                string.Equals(LoadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            UnloadLocked();
+
+            if (!File.Exists(modelPath))
+            {
+                LastError = "未找到本地模型文件 (.gguf)";
+                return false;
+            }
+
+            if (!_native.TryLoad(_aiDir))
+            {
+                LastError = _native.LastError;
+                return false;
+            }
+
+            try
+            {
+                var mparams = _native.ModelDefaultParams();
+                mparams.n_gpu_layers = 0; // CPU-only predictable footprint
+
+                byte[] pathBytes = Encoding.UTF8.GetBytes(modelPath + '\0');
+                fixed (byte* pPath = pathBytes)
+                {
+                    _model = _native.ModelLoadFromFile(pPath, mparams);
+                }
+
+                if (_model == 0)
+                {
+                    LastError = "加载 GGUF 模型失败（文件可能损坏或不兼容）";
+                    return false;
+                }
+
+                var cparams = _native.ContextDefaultParams();
+                _ctxSize = Math.Clamp(contextSize, 256, 2048);
+                cparams.n_ctx = (uint)_ctxSize;
+                cparams.n_batch = 256;
+                cparams.n_ubatch = 256;
+                cparams.n_seq_max = 1;
+                int useThreads = threads > 0 ? threads : Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+                cparams.n_threads = useThreads;
+                cparams.n_threads_batch = useThreads;
+                cparams.no_perf = 1;
+
+                _ctx = _native.InitFromModel(_model, cparams);
+                if (_ctx == 0)
+                {
+                    _native.ModelFree(_model);
+                    _model = 0;
+                    LastError = "初始化 llama.cpp 推理上下文失败";
+                    return false;
+                }
+
+                _vocab = _native.ModelGetVocab(_model);
+                _vocabSize = _native.VocabNTokens(_vocab);
+                _baseLogitsBuf = new float[_vocabSize];
+                LoadedModelPath = modelPath;
+                LastError = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                UnloadLocked();
+                LastError = $"加载模型异常：{ex.Message}";
+                return false;
+            }
+        }
+    }
+
+    public void Unload()
+    {
+        lock (_sync) UnloadLocked();
+    }
+
+    private void UnloadLocked()
+    {
+        if (_ctx != 0 && _native.IsLoaded)
+        {
+            try { _native.Free(_ctx); } catch { }
+            _ctx = 0;
+        }
+        if (_model != 0 && _native.IsLoaded)
+        {
+            try { _native.ModelFree(_model); } catch { }
+            _model = 0;
+        }
+        _vocab = 0;
+        _vocabSize = 0;
+        _baseLogitsBuf = null;
+        LoadedModelPath = null;
+    }
+
+    public double[]? ScoreCandidates(string context, IReadOnlyList<string> candidates, CancellationToken ct)
+    {
+        if (candidates.Count == 0) return [];
+
+        lock (_sync)
+        {
+            if (_ctx == 0 || _vocab == 0 || _baseLogitsBuf is null) return null;
+            if (ct.IsCancellationRequested) return null;
+
+            nint mem = _native.GetMemory(_ctx);
+            _native.MemoryClear(mem, 1);
+
+            int[] ctxTokens = string.IsNullOrEmpty(context)
+                ? [Math.Max(0, _native.VocabBos(_vocab))]
+                : TokenizeLocked(context, addSpecial: true);
+
+            if (ctxTokens.Length == 0)
+                ctxTokens = [Math.Max(0, _native.VocabBos(_vocab))];
+
+            int maxCtxTokens = Math.Max(32, _ctxSize - 64);
+            if (ctxTokens.Length > maxCtxTokens)
+                ctxTokens = ctxTokens[^maxCtxTokens..];
+
+            if (!DecodeSequenceLocked(ctxTokens, startPos: 0, allLogits: false))
+                return null;
+
+            float* lastLogits = _native.GetLogitsIth(_ctx, ctxTokens.Length - 1);
+            if (lastLogits == null) return null;
+
+            new ReadOnlySpan<float>(lastLogits, _vocabSize).CopyTo(_baseLogitsBuf);
+            int basePos = ctxTokens.Length;
+            var scores = new double[candidates.Count];
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (ct.IsCancellationRequested) return null;
+
+                int[] candTokens = TokenizeLocked(candidates[i], addSpecial: false);
+                if (candTokens.Length == 0)
+                {
+                    scores[i] = -20.0;
+                    continue;
+                }
+
+                // Compute log-prob of first candidate token directly from cached context logits
+                double totalLogProb = LogSoftmaxOfToken(_baseLogitsBuf, candTokens[0]);
+
+                if (candTokens.Length > 1)
+                {
+                    // Trim KV cache back to end of context (instant prefix reuse)
+                    _native.MemorySeqRm(mem, 0, basePos, -1);
+
+                    int prefixLen = candTokens.Length - 1;
+                    if (!DecodeSequenceLocked(candTokens.AsSpan(0, prefixLen), startPos: basePos, allLogits: true))
+                    {
+                        scores[i] = -20.0;
+                        continue;
+                    }
+
+                    for (int t = 0; t < prefixLen; t++)
+                    {
+                        float* logits = _native.GetLogitsIth(_ctx, t);
+                        if (logits == null) break;
+                        totalLogProb += LogSoftmaxOfToken(new ReadOnlySpan<float>(logits, _vocabSize), candTokens[t + 1]);
+                    }
+                }
+
+                scores[i] = totalLogProb / candTokens.Length;
+            }
+
+            return scores;
+        }
+    }
+
+    public string? PredictContinuation(string context, int maxTokens, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(context) || context.Length < 2) return null;
+
+        lock (_sync)
+        {
+            if (_ctx == 0 || _vocab == 0) return null;
+            if (ct.IsCancellationRequested) return null;
+
+            nint mem = _native.GetMemory(_ctx);
+            _native.MemoryClear(mem, 1);
+
+            int[] ctxTokens = TokenizeLocked(context, addSpecial: true);
+            if (ctxTokens.Length == 0) return null;
+
+            int maxCtxTokens = Math.Max(32, _ctxSize - maxTokens - 16);
+            if (ctxTokens.Length > maxCtxTokens)
+                ctxTokens = ctxTokens[^maxCtxTokens..];
+
+            if (!DecodeSequenceLocked(ctxTokens, startPos: 0, allLogits: false))
+                return null;
+
+            int curPos = ctxTokens.Length;
+            int lastBatchIdx = ctxTokens.Length - 1;
+            var recentTokens = new List<int>(maxTokens + 8);
+            for (int k = Math.Max(0, ctxTokens.Length - 8); k < ctxTokens.Length; k++)
+                recentTokens.Add(ctxTokens[k]);
+
+            var utf8Decoder = Encoding.UTF8.GetDecoder();
+            var sb = new StringBuilder(32);
+            Span<byte> pieceBytes = stackalloc byte[128];
+            Span<char> charBuf = stackalloc char[128];
+            Span<int> singleTok = stackalloc int[1];
+
+            int tokenLimit = Math.Clamp(maxTokens, 4, 24);
+            for (int step = 0; step < tokenLimit; step++)
+            {
+                if (ct.IsCancellationRequested) return null;
+
+                float* logits = _native.GetLogitsIth(_ctx, lastBatchIdx);
+                if (logits == null) break;
+
+                int nextToken = SampleGreedyWithPenalty(new ReadOnlySpan<float>(logits, _vocabSize), recentTokens, 1.18f);
+                if (nextToken < 0 || _native.VocabIsEog(_vocab, nextToken) != 0)
+                    break;
+
+                int nBytes;
+                fixed (byte* pBuf = pieceBytes)
+                {
+                    nBytes = _native.TokenToPiece(_vocab, nextToken, pBuf, pieceBytes.Length, 0, 0);
+                }
+
+                if (nBytes > 0)
+                {
+                    int nChars = utf8Decoder.GetChars(pieceBytes[..Math.Min(nBytes, pieceBytes.Length)], charBuf, flush: false);
+                    bool stopNow = false;
+                    for (int c = 0; c < nChars; c++)
+                    {
+                        char ch = charBuf[c];
+                        if (ch is '\r' or '\n' or '\t' or '<' or '>' or '`' or '#')
+                        {
+                            stopNow = true;
+                            break;
+                        }
+                        if (char.IsControl(ch)) continue;
+                        sb.Append(ch);
+                        if (sb.Length >= 14)
+                        {
+                            stopNow = true;
+                            break;
+                        }
+                        if (sb.Length >= 4 && ch is '。' or '！' or '？' or '；' or '.' or '!' or '?')
+                        {
+                            stopNow = true;
+                            break;
+                        }
+                    }
+
+                    if (stopNow) break;
+                }
+
+                recentTokens.Add(nextToken);
+                singleTok[0] = nextToken;
+                if (!DecodeSequenceLocked(singleTok, startPos: curPos, allLogits: false))
+                    break;
+
+                curPos++;
+                lastBatchIdx = 0;
+            }
+
+            string result = CleanContinuation(sb.ToString());
+            return result.Length >= 2 ? result : null;
+        }
+    }
+
+    private int[] TokenizeLocked(string text, bool addSpecial)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(text);
+        int cap = utf8.Length + 8;
+        int[] buf = new int[cap];
+        fixed (byte* pText = utf8)
+        fixed (int* pTok = buf)
+        {
+            int n = _native.Tokenize(_vocab, pText, utf8.Length, pTok, cap, addSpecial ? (byte)1 : (byte)0, 0);
+            if (n < 0)
+            {
+                cap = -n + 4;
+                buf = new int[cap];
+                fixed (int* pTok2 = buf)
+                    n = _native.Tokenize(_vocab, pText, utf8.Length, pTok2, cap, addSpecial ? (byte)1 : (byte)0, 0);
+            }
+            if (n <= 0) return [];
+            Array.Resize(ref buf, n);
+            return buf;
+        }
+    }
+
+    private bool DecodeSequenceLocked(ReadOnlySpan<int> tokens, int startPos, bool allLogits)
+    {
+        if (tokens.Length == 0) return true;
+
+        var batch = _native.BatchInit(tokens.Length, 0, 1);
+        try
+        {
+            batch.n_tokens = tokens.Length;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                batch.token[i] = tokens[i];
+                batch.pos[i] = startPos + i;
+                batch.n_seq_id[i] = 1;
+                batch.seq_id[i][0] = 0;
+                batch.logits[i] = (allLogits || i == tokens.Length - 1) ? (sbyte)1 : (sbyte)0;
+            }
+
+            return _native.Decode(_ctx, batch) == 0;
+        }
+        finally
+        {
+            _native.BatchFree(batch);
+        }
+    }
+
+    private static double LogSoftmaxOfToken(ReadOnlySpan<float> logits, int targetToken)
+    {
+        if ((uint)targetToken >= (uint)logits.Length) return -20.0;
+
+        float maxVal = float.NegativeInfinity;
+        for (int i = 0; i < logits.Length; i++)
+        {
+            if (logits[i] > maxVal) maxVal = logits[i];
+        }
+
+        double sumExp = 0.0;
+        for (int i = 0; i < logits.Length; i++)
+            sumExp += Math.Exp(logits[i] - maxVal);
+
+        return (logits[targetToken] - maxVal) - Math.Log(sumExp);
+    }
+
+    private static int SampleGreedyWithPenalty(ReadOnlySpan<float> logits, List<int> recentTokens, float penalty)
+    {
+        int bestIdx = -1;
+        float bestVal = float.NegativeInfinity;
+
+        for (int i = 0; i < logits.Length; i++)
+        {
+            float val = logits[i];
+            if (recentTokens.Contains(i))
+                val = val > 0 ? val / penalty : val * penalty;
+
+            if (val > bestVal)
+            {
+                bestVal = val;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    internal static string CleanContinuation(string raw)
+    {
+        string s = raw.Trim();
+        // Trim leading punctuation if model immediately echoed a comma/colon
+        s = s.TrimStart(' ', '\t', '，', ',', '：', ':', '、');
+        if (s.Length > 15) s = s[..15];
+        return s.Trim();
+    }
+
+    public void Dispose()
+    {
+        Unload();
+        _native.Dispose();
+    }
+}

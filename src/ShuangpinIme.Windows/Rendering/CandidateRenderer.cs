@@ -11,10 +11,12 @@ internal sealed unsafe class CandidateRenderer : IDisposable
     private readonly List<(RectF Bounds, int Index)> _candidateHits = [];
     private RectF _prevPageHit;
     private RectF _nextPageHit;
+    private RectF _ghostHit;
 
     public IReadOnlyList<(RectF Bounds, int Index)> CandidateHits => _candidateHits;
     public RectF PrevPageHit => _prevPageHit;
     public RectF NextPageHit => _nextPageHit;
+    public RectF GhostHit => _ghostHit;
 
     public CandidateRenderer()
     {
@@ -24,6 +26,16 @@ internal sealed unsafe class CandidateRenderer : IDisposable
 
     public (int width, int height) Measure(ImeViewState state, float s, bool showShape)
     {
+        bool hasGhost = !string.IsNullOrEmpty(state.GhostText);
+        bool ghostOnly = hasGhost && state.RawInput.Length == 0 && !(state.IsAssociationMode && state.Candidates.Count > 0);
+
+        if (ghostOnly)
+        {
+            float ghostW = 86f + EstimateTextWidth(state.GhostText!, 14.5f) + 88f;
+            float logicalGW = Math.Clamp(ghostW, 240f, 760f);
+            return ((int)MathF.Round(logicalGW * s), (int)MathF.Round(42f * s));
+        }
+
         float itemsW = 28f;
         for (int i = 0; i < state.Candidates.Count; i++)
         {
@@ -31,11 +43,13 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             // Generous width estimate; exact GDI+ measurement is used during drawing
             float textW = EstimateTextWidth(c.Text, 16.0f) + 12f;
             float shapeW = (showShape && !string.IsNullOrEmpty(c.ShapeCode) && c.Text.Length == 1) ? 28f : 0f;
-            itemsW += 24f + textW + shapeW + 14f;
+            float aiW = c.SourceTag == "AI" ? 26f : 0f;
+            itemsW += 24f + textW + shapeW + aiW + 14f;
         }
-        float preeditW = 155f + EstimateTextWidth(state.PreeditDisplay, 14.0f) + 16f;
-        float logicalW = Math.Clamp(MathF.Max(itemsW, preeditW), 280f, 920f);
-        float logicalH = 76f;
+        float preeditW = (state.IsAiReranked ? 185f : 155f) + EstimateTextWidth(state.PreeditDisplay, 14.0f) + 16f;
+        float ghostRowW = hasGhost ? (90f + EstimateTextWidth(state.GhostText!, 13.5f) + 84f) : 0f;
+        float logicalW = Math.Clamp(MathF.Max(MathF.Max(itemsW, preeditW), ghostRowW), 280f, 920f);
+        float logicalH = hasGhost ? 108f : 76f;
         return ((int)MathF.Round(logicalW * s), (int)MathF.Round(logicalH * s));
     }
 
@@ -110,6 +124,10 @@ internal sealed unsafe class CandidateRenderer : IDisposable
         _candidateHits.Clear();
         _prevPageHit = default;
         _nextPageHit = default;
+        _ghostHit = default;
+
+        bool hasGhost = !string.IsNullOrEmpty(state.GhostText);
+        bool ghostOnly = hasGhost && state.RawInput.Length == 0 && !(state.IsAssociationMode && state.Candidates.Count > 0);
 
         GdipCreateFont(_fontFamilyUi, 13.5f * s, FontStyleBold, UnitPixel, out nint fontPreedit);
         GdipCreateFont(_fontFamilyUi, 10.5f * s, FontStyleRegular, UnitPixel, out nint fontBadge);
@@ -117,16 +135,24 @@ internal sealed unsafe class CandidateRenderer : IDisposable
         GdipCreateFont(_fontFamilyUi, 15.0f * s, FontStyleBold, UnitPixel, out nint fontCandBold);
         GdipCreateFont(_fontFamilyUi, 11.5f * s, FontStyleBold, UnitPixel, out nint fontIdx);
         GdipCreateFont(_fontFamilyUi, 10.0f * s, FontStyleRegular, UnitPixel, out nint fontShape);
+        GdipCreateFont(_fontFamilyUi, 13.5f * s, FontStyleRegular, UnitPixel, out nint fontGhost);
 
         try
         {
             float m = 2f * s;
             FillRoundedRect(g, Argb(246, 22, 26, 38), m, m, width - m * 2, height - m * 2, 11f * s);
-            DrawRoundedRect(g, Argb(150, 96, 155, 245), 1.2f * s, m, m, width - m * 2, height - m * 2, 11f * s);
+            uint borderCol = ghostOnly ? Argb(175, 167, 139, 250) : Argb(150, 96, 155, 245);
+            DrawRoundedRect(g, borderCol, 1.2f * s, m, m, width - m * 2, height - m * 2, 11f * s);
+
+            if (ghostOnly)
+            {
+                DrawGhostStrip(g, 10f * s, 7f * s, width - 20f * s, height - 14f * s, s, state.GhostText!, fontIdx, fontGhost, fontBadge);
+                return;
+            }
 
             // Top row: preedit + mode + clickable ◀ 1/N ▶ page controls
             float padX = 12f * s;
-            float rightControlsW = 148f * s;
+            float rightControlsW = (state.IsAiReranked ? 182f : 148f) * s;
             var preeditRect = new RectF(padX, 6f * s, width - padX * 2 - rightControlsW, 22f * s);
             uint preeditColor = state.IsAssociationMode ? Argb(255, 251, 191, 36) : Argb(255, 125, 211, 252);
             DrawText(g, state.PreeditDisplay, fontPreedit, preeditColor, preeditRect, StringAlignmentNear, StringAlignmentCenter);
@@ -152,6 +178,13 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             var pageRect = new RectF(nextRect.X - 36f * s, btnY, 34f * s, btnH);
             var prevRect = new RectF(pageRect.X - btnW - 2f * s, btnY, btnW, btnH);
             var modeRect = new RectF(prevRect.X - 48f * s, btnY, 44f * s, btnH);
+
+            if (state.IsAiReranked)
+            {
+                var aiPill = new RectF(modeRect.X - 30f * s, btnY + 1f * s, 26f * s, btnH - 2f * s);
+                FillRoundedRect(g, Argb(220, 124, 58, 237), aiPill.X, aiPill.Y, aiPill.Width, aiPill.Height, 5f * s);
+                DrawText(g, "AI", fontShape, Argb(255, 245, 243, 255), aiPill, StringAlignmentCenter, StringAlignmentCenter);
+            }
 
             DrawText(g, modeLabel, fontBadge, Argb(175, 165, 185, 215), modeRect, StringAlignmentFar, StringAlignmentCenter);
 
@@ -180,12 +213,14 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 var c = state.Candidates[i];
                 bool isHl = i == state.HighlightIndex && !state.IsAssociationMode;
                 bool showShape = showShapeSetting && !string.IsNullOrEmpty(c.ShapeCode) && c.Text.Length == 1;
+                bool showAiBadge = c.SourceTag == "AI";
 
                 nint useFont = isHl ? fontCandBold : fontCand;
                 float measuredTextW = MeasureTextWidth(g, c.Text, useFont) + 4f * s;
                 float idxW = 20f * s;
                 float shapeW = showShape ? (MeasureTextWidth(g, c.ShapeCode!, fontShape) + 4f * s) : 0f;
-                float itemW = 6f * s + idxW + measuredTextW + shapeW + 6f * s;
+                float aiW = showAiBadge ? 22f * s : 0f;
+                float itemW = 6f * s + idxW + measuredTextW + shapeW + aiW + 6f * s;
 
                 if (curX + itemW > width - padX + 4f * s && i > 0) break;
 
@@ -210,8 +245,24 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                     DrawText(g, c.ShapeCode!, fontShape, shColor, shRect, StringAlignmentNear, StringAlignmentCenter);
                 }
 
+                if (showAiBadge)
+                {
+                    var badgeRect = new RectF(curX + 5f * s + idxW + measuredTextW + shapeW, rowY + 7f * s, 20f * s, 16f * s);
+                    FillRoundedRect(g, Argb(220, 139, 92, 246), badgeRect.X, badgeRect.Y, badgeRect.Width, badgeRect.Height, 4f * s);
+                    DrawText(g, "AI", fontShape, Argb(255, 255, 255, 255), badgeRect, StringAlignmentCenter, StringAlignmentCenter);
+                }
+
                 _candidateHits.Add((itemRect, i));
                 curX += itemW + 6f * s;
+            }
+
+            if (hasGhost)
+            {
+                GdipCreatePen1(Argb(50, 167, 139, 250), 1f * s, UnitPixel, out nint gPen);
+                GdipDrawLine(g, gPen, padX, 72f * s, width - padX, 72f * s);
+                GdipDeletePen(gPen);
+
+                DrawGhostStrip(g, padX, 75f * s, width - padX * 2, 27f * s, s, state.GhostText!, fontIdx, fontGhost, fontBadge);
             }
         }
         finally
@@ -222,7 +273,28 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             GdipDeleteFont(fontCandBold);
             GdipDeleteFont(fontIdx);
             GdipDeleteFont(fontShape);
+            GdipDeleteFont(fontGhost);
         }
+    }
+
+    private void DrawGhostStrip(nint g, float x, float y, float w, float h, float s, string ghostText, nint fontIdx, nint fontGhost, nint fontBadge)
+    {
+        var stripRect = new RectF(x, y, w, h);
+        FillRoundedRect(g, Argb(150, 44, 34, 72), stripRect.X, stripRect.Y, stripRect.Width, stripRect.Height, 6f * s);
+
+        float pillW = 62f * s;
+        var pillRect = new RectF(x + 4f * s, y + (h - 20f * s) / 2f, pillW, 20f * s);
+        FillRoundedRect(g, Argb(235, 124, 58, 237), pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height, 5f * s);
+        DrawText(g, "Tab 续写", fontBadge, Argb(255, 255, 255, 255), pillRect, StringAlignmentCenter, StringAlignmentCenter);
+
+        float hintW = 66f * s;
+        var textRect = new RectF(pillRect.X + pillW + 8f * s, y, Math.Max(40f * s, w - pillW - hintW - 18f * s), h);
+        DrawText(g, ghostText, fontGhost, Argb(245, 224, 215, 255), textRect, StringAlignmentNear, StringAlignmentCenter);
+
+        var hintRect = new RectF(x + w - hintW - 4f * s, y, hintW, h);
+        DrawText(g, "Tab 上屏", fontBadge, Argb(190, 196, 181, 253), hintRect, StringAlignmentFar, StringAlignmentCenter);
+
+        _ghostHit = stripRect;
     }
 
     public void Dispose()

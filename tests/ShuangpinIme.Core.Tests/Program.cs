@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using ShuangpinIme.Core.Ai;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
@@ -380,8 +381,121 @@ var emptySession = idleTracker.GetSummary();
 Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySession.TotalChars == 6 &&
     emptySession.PeakCpm == afterPause.PeakCpm, "重置会话后等待打字，保留累计字数和历史最高字速");
 
+// --- Target B: Local AI Prediction Engine Tests ---
+{
+    var ctxWin = new AiContextWindow(maxChars: 20);
+    ctxWin.Append("今天天气真不错我们去公园玩了一整天特别开心真的很好");
+    Assert(ctxWin.Length == 20 && ctxWin.GetSnapshot().EndsWith("特别开心真的很好"), "AI滑动上下文窗口按上限截断", ctxWin.GetSnapshot());
+    ctxWin.Backspace(2);
+    Assert(ctxWin.GetSnapshot().EndsWith("特别开心真的"), "AI上下文支持退格修正", ctxWin.GetSnapshot());
+    ctxWin.Append("玩\n新的一句");
+    Assert(ctxWin.GetSnapshot() == "新的一句", "AI上下文遇换行自动重置短句语境", ctxWin.GetSnapshot());
+
+    string tempAiDir = Path.Combine(Path.GetTempPath(), $"xs-ai-test-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempAiDir);
+    string fakeModel = Path.Combine(tempAiDir, "test.gguf");
+    byte[] ggufBytes = new byte[2048];
+    ggufBytes[0] = (byte)'G'; ggufBytes[1] = (byte)'G'; ggufBytes[2] = (byte)'U'; ggufBytes[3] = (byte)'F';
+    File.WriteAllBytes(fakeModel, ggufBytes);
+    string badModel = Path.Combine(tempAiDir, "bad.gguf");
+    File.WriteAllBytes(badModel, new byte[2048]);
+    try
+    {
+        Assert(AiModelManager.ValidateGgufMagic(fakeModel) && !AiModelManager.ValidateGgufMagic(badModel),
+            "GGUF 模型文件头魔数校验");
+
+        using var mockBackend = new MockLlmBackend();
+        using var aiSvc = new AiPredictionService(mockBackend)
+        {
+            Enabled = true,
+            ContextRerankEnabled = true,
+            GhostCompletionEnabled = true,
+            IdleUnloadMinutes = 5,
+            TriggerDelayMs = 10,
+            ModelPath = fakeModel
+        };
+        aiSvc.RecordCommittedText("我写了一段深度学");
+
+        var candList = new List<CandidateItem>
+        {
+            new() { Text = "代马", PinyinDisplay = "dai ma", Score = 100, ConsumedLength = 4 },
+            new() { Text = "代码", PinyinDisplay = "dai ma", Score = 95, ConsumedLength = 4 }
+        };
+        var rerankDone = new ManualResetEventSlim(false);
+        List<CandidateItem>? rerankedOut = null;
+        aiSvc.RequestContextRerank("dlma", candList, (_, res) => { rerankedOut = res; rerankDone.Set(); });
+        Assert(rerankDone.Wait(3000) && rerankedOut is { Count: 2 } && rerankedOut[0].Text == "代码" && rerankedOut[0].SourceTag == "AI",
+            "本地 AI 异步语境重排将更契合上下文的候选置顶并标记 AI");
+
+        var ghostDone = new ManualResetEventSlim(false);
+        string? ghostOut = null;
+        aiSvc.RequestGhostCompletion((_, g) => { ghostOut = g; ghostDone.Set(); });
+        Assert(ghostDone.Wait(3000) && ghostOut == "习模型的训练脚本",
+            "本地 AI 异步防抖预测 Tab 幽灵字续写", ghostOut ?? "(null)");
+
+        // Idle auto-unload test
+        Assert(aiSvc.IsModelLoaded, "推理后模型处于已加载状态");
+        Assert(!aiSvc.CheckIdleUnload(DateTime.UtcNow.AddMinutes(2)), "空闲 2 分钟未达阈值不卸载");
+        Assert(aiSvc.CheckIdleUnload(DateTime.UtcNow.AddMinutes(6)) && !aiSvc.IsModelLoaded,
+            "空闲超过 5 分钟自动卸载模型释放内存");
+
+        // Engine stale rerank guard & Tab ghost acceptance
+        var aiEng = new ImeEngine(lexicon, xiaohe) { InputMode = InputMode.HybridShuangpinAndQuanpin };
+        foreach (char ch in "dlma") aiEng.ProcessChar(ch);
+        Assert(!aiEng.TryApplyAiRerank("other", rerankedOut!), "输入已变更时拒绝过期 AI 重排结果");
+        Assert(aiEng.TryApplyAiRerank("dlma", rerankedOut!) && aiEng.GetViewState().IsAiReranked && aiEng.GetViewState().Candidates[0].Text == "代码",
+            "输入匹配时应用 AI 重排结果");
+
+        aiEng.SetGhostText("已经跑通了");
+        string? tabCombined = aiEng.AcceptGhostText();
+        Assert(tabCombined == "代码已经跑通了" && !aiEng.HasGhostText && !aiEng.HasActiveComposition,
+            "组合态按 Tab 一键上屏高亮候选与幽灵续写", tabCombined ?? "(null)");
+
+        aiEng.SetGhostText("非常流畅");
+        string? tabStandalone = aiEng.AcceptGhostText();
+        Assert(tabStandalone == "非常流畅" && !aiEng.HasGhostText,
+            "空闲态按 Tab 一键上屏独立幽灵续写", tabStandalone ?? "(null)");
+
+        Assert(LlamaCppBackend.CleanContinuation("，测试一下续写效果很好哈哈哈哈哈哈哈哈") == "测试一下续写效果很好哈哈哈哈哈",
+            "续写文本清洗前导标点并限制长度");
+    }
+    finally
+    {
+        try { Directory.Delete(tempAiDir, recursive: true); } catch { }
+    }
+}
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
+
+sealed class MockLlmBackend : ILocalLlmBackend
+{
+    public bool IsRuntimeAvailable => true;
+    public bool IsLoaded { get; private set; }
+    public string? LoadedModelPath { get; private set; }
+    public string? LastError => null;
+
+    public bool TryLoad(string modelPath, int threads, int contextSize = 512)
+    {
+        IsLoaded = true;
+        LoadedModelPath = modelPath;
+        return true;
+    }
+
+    public void Unload()
+    {
+        IsLoaded = false;
+        LoadedModelPath = null;
+    }
+
+    public double[]? ScoreCandidates(string context, IReadOnlyList<string> candidates, CancellationToken ct) =>
+        candidates.Select(c => c == "代码" ? -0.8 : -4.5).ToArray();
+
+    public string? PredictContinuation(string context, int maxTokens, CancellationToken ct) =>
+        "习模型的训练脚本";
+
+    public void Dispose() => Unload();
+}
 
 sealed class TestUpdateServer(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
 {

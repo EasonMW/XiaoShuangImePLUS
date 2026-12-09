@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using ShuangpinIme.Core.Ai;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Windows.Native;
 using static ShuangpinIme.Windows.Native.GdiPlus;
@@ -34,6 +35,13 @@ internal enum SettingsAction
     ToggleTraditional,
     CheckAppUpdate,
     ResetTypingStats,
+    ToggleAiEnabled,
+    ToggleAiRerank,
+    ToggleAiGhost,
+    SetAiIdleUnload,
+    DownloadAiAssets,
+    ImportLocalAiModel,
+    UnloadAiModelNow,
     DialogPrimary,
     DialogDismiss
 }
@@ -88,7 +96,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
     public bool IsVisible => _hwnd != 0 && _isVisible;
 
-    private static readonly string[] TabNames = ["输入方案", "键盘与外观", "打字评分", "词库与更新", "系统与常规"];
+    private static readonly string[] TabNames = ["输入方案", "AI 预测", "键盘与外观", "打字评分", "词库与更新", "系统与常规"];
+    private static readonly (string Label, int Minutes)[] IdleUnloadItems = [("3 分钟", 3), ("5 分钟", 5), ("10 分钟", 10), ("常驻", 0)];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
     [
         (InputMode.HybridShuangpinAndQuanpin, "双拼 + 全拼混输", "同时支持双拼与全拼"),
@@ -291,7 +300,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             // Brand badge ("双") + title in sidebar
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
-            DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "小双输入法 PLUS", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
             DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
@@ -325,9 +334,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
             float cy = 22f * s;
 
             if (_activeTab == 0) DrawSchemesTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 1) DrawAppearanceTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 2) DrawStatsTab(g, cx, cy, cw, s, fBrand, fSection, fItemBold, fItem, fSub, fStat);
-            else if (_activeTab == 3) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
+            else if (_activeTab == 1) DrawAiTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
+            else if (_activeTab == 2) DrawAppearanceTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
+            else if (_activeTab == 3) DrawStatsTab(g, cx, cy, cw, s, fBrand, fSection, fItemBold, fItem, fSub, fStat);
+            else if (_activeTab == 4) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
             else DrawSystemTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
 
             // Render in-app dark-Fluent modal overlay on top if active
@@ -578,9 +588,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
         string[] shortcuts =
         [
             "左 Shift 单击 / Ctrl+Alt+Space  →  切换 中 / 英",
+            "Tab  →  一键接受 AI 幽灵字整句续写",
             "Ctrl + .  →  中/英标点   |   Shift + Space  →  半/全角",
             "Ctrl + Shift + F  →  简/繁切换   |   [ / ]  →  候选翻页",
-            "Space / 1-9  →  上屏候选   |   Enter  →  上屏原文",
             "Ctrl + Alt + P  →  键盘提示   |   Ctrl + Alt + T  →  鼠标穿透"
         ];
         for (int i = 0; i < shortcuts.Length; i++)
@@ -589,6 +599,95 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 new RectF(card.X + 14f * s, card.Y + 10f * s + i * 27f * s, card.Width - 28f * s, 24f * s),
                 StringAlignmentNear, StringAlignmentCenter);
         }
+    }
+
+    private void DrawAiTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub)
+    {
+        var cfg = _host.Config;
+        var st = _host.GetAiStatus();
+        var assets = _host.GetAiAssetsStatus();
+
+        DrawText(g, "本地 AI 小模型预测（完全离线 · 零隐私外传）", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 30f * s;
+
+        // Status banner card
+        float cardH = 74f * s;
+        uint borderCol = st.Status switch
+        {
+            AiRuntimeStatus.Ready => Argb(255, 16, 185, 129),
+            AiRuntimeStatus.Standby => Argb(255, 139, 92, 246),
+            AiRuntimeStatus.Error => Argb(255, 239, 68, 68),
+            _ => Argb(255, 59, 130, 246)
+        };
+        FillRoundedRect(g, Argb(255, 27, 34, 52), x, y, w, cardH, 11f * s);
+        DrawRoundedRect(g, borderCol, 1.2f * s, x, y, w, cardH, 11f * s);
+
+        string badgeTxt = st.IsModelLoaded ? "已加载" : (assets.HasRuntime && assets.HasModel ? "已就绪" : "未安装");
+        uint badgeBg = st.IsModelLoaded
+            ? Argb(255, 16, 185, 129)
+            : (assets.HasRuntime && assets.HasModel ? Argb(255, 124, 58, 237) : Argb(255, 71, 85, 105));
+        FillRoundedRect(g, badgeBg, x + 14f * s, y + 14f * s, 56f * s, 24f * s, 6f * s);
+        DrawText(g, badgeTxt, fSub, Argb(255, 255, 255, 255), new RectF(x + 14f * s, y + 14f * s, 56f * s, 24f * s), StringAlignmentCenter, StringAlignmentCenter);
+
+        string headline = _host.IsDownloadingAi
+            ? (_host.AiDownloadStatusText ?? $"正在下载 ({_host.AiDownloadPercent}%)...")
+            : st.StatusText;
+        DrawText(g, headline, fBold, Argb(255, 245, 248, 255), new RectF(x + 80f * s, y + 13f * s, w - 94f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+
+        string rtInfo = assets.HasRuntime ? "llama.dll ✓" : "llama.dll 未装";
+        string modelInfo = assets.HasModel
+            ? $"{Path.GetFileName(assets.ModelPath)} ({assets.ModelSizeBytes / (1024.0 * 1024.0):F0} MB)"
+            : "模型未下载 (推荐 Qwen2.5-0.5B Q4_K_M)";
+        string statLine = $"{rtInfo}  ·  {modelInfo}  ·  重排 {st.RerankCount} 次 / 续写 {st.GhostAcceptedCount} 次";
+        DrawText(g, statLine, fSub, Argb(255, 148, 163, 184), new RectF(x + 14f * s, y + 44f * s, w - 28f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+
+        if (_host.IsDownloadingAi)
+        {
+            float barY = y + cardH - 6f * s;
+            float barW = (w - 28f * s) * Math.Clamp(_host.AiDownloadPercent, 0, 100) / 100f;
+            FillRoundedRect(g, Argb(255, 42, 52, 74), x + 14f * s, barY, w - 28f * s, 4f * s, 2f * s);
+            if (barW > 2f)
+                FillRoundedRect(g, Argb(255, 139, 92, 246), x + 14f * s, barY, barW, 4f * s, 2f * s);
+        }
+
+        y += cardH + 12f * s;
+
+        // Feature switches
+        y = DrawToggleRow(g, x, y, w, s, "启用本地 AI 预测引擎", "传统引擎保持 1ms 极速出字，小模型后台异步增强", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
+        float subX = x + 12f * s;
+        float subW = w - 12f * s;
+        y = DrawToggleRow(g, subX, y, subW, s, "语境语义重排 (Context Rerank)", "结合最近 60 字上下文，异步纠正同音词与专业术语排序", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fBold, fSub, enabled: cfg.AiEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, "Tab 幽灵字整句续写 (Ghost Text)", "打字停顿 ~280ms 后预测后续 5-15 字，按 Tab 一键上屏", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fBold, fSub, enabled: cfg.AiEnabled);
+
+        y += 4f * s;
+        DrawText(g, "空闲自动卸载", fBold, Argb(235, 226, 232, 240), new RectF(x, y, 92f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
+        float px = x + 98f * s;
+        for (int i = 0; i < IdleUnloadItems.Length; i++)
+        {
+            bool cur = cfg.AiIdleUnloadMinutes == IdleUnloadItems[i].Minutes;
+            var r = new RectF(px + i * 74f * s, y, 66f * s, 28f * s);
+            FillRoundedRect(g, cur ? Argb(235, 124, 58, 237) : Argb(210, 34, 41, 58), r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawText(g, IdleUnloadItems[i].Label, fNorm, Argb(255, 245, 250, 255), r, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(r, SettingsAction.SetAiIdleUnload, IdleUnloadItems[i].Minutes));
+        }
+
+        if (st.IsModelLoaded)
+        {
+            var ulRect = new RectF(x + w - 96f * s, y, 96f * s, 28f * s);
+            FillRoundedRect(g, Argb(220, 52, 42, 68), ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
+            DrawText(g, "立即释放内存", fSub, Argb(255, 216, 180, 254), ulRect, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(ulRect, SettingsAction.UnloadAiModelNow));
+        }
+
+        y += 40f * s;
+        float gap = 10f * s;
+        float bw = (w - gap) / 2f;
+        float bh = 40f * s;
+        string dlLabel = _host.IsDownloadingAi
+            ? $"下载中 ({_host.AiDownloadPercent}%)..."
+            : (assets.HasRuntime && assets.HasModel ? "重新检查 / 补齐 AI 组件" : "一键下载引擎 + Qwen2.5-0.5B");
+        DrawActionButton(g, x, y, bw, bh, s, dlLabel, true, SettingsAction.DownloadAiAssets, fBold);
+        DrawActionButton(g, x + bw + gap, y, bw, bh, s, "导入本地 .gguf 模型文件", false, SettingsAction.ImportLocalAiModel, fNorm);
     }
 
     private float DrawToggleRow(nint g, float x, float y, float w, float s, string title, string sub, bool isOn, SettingsAction action, nint fBold, nint fSub, bool enabled = true)
@@ -780,6 +879,13 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
             case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
+            case SettingsAction.ToggleAiEnabled: _host.ToggleAiEnabledFromSettings(); break;
+            case SettingsAction.ToggleAiRerank: _host.ToggleAiRerankFromSettings(); break;
+            case SettingsAction.ToggleAiGhost: _host.ToggleAiGhostFromSettings(); break;
+            case SettingsAction.SetAiIdleUnload: _host.SetAiIdleUnloadMinutesFromSettings(hit.IntVal); break;
+            case SettingsAction.DownloadAiAssets: _host.DownloadAiAssetsFromSettings(); break;
+            case SettingsAction.ImportLocalAiModel: _host.ImportLocalAiModelFromSettings(); break;
+            case SettingsAction.UnloadAiModelNow: _host.UnloadAiModelNowFromSettings(); break;
             case SettingsAction.DialogPrimary:
             {
                 var act = _dialogPrimaryAction;

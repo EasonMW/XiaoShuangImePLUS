@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using ShuangpinIme.Core.Ai;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
@@ -37,8 +38,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private const nuint TimerSystemIme = 104;
     private const nuint TimerSystemImeSwitch = 105;
     private const nuint TimerTrayRetry = 106;
+    private const nuint TimerAiIdleUnload = 107;
     private const uint AutoHideDelayMs = 1800;
     private const uint TrayRetryMs = 2000;
+    private const uint AiIdleCheckMs = 30_000;
     private const uint HourMs = 60 * 60 * 1000;
     private const uint AppUpdateCheckIntervalMs = 24 * HourMs;
 
@@ -91,6 +94,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly string _baseDir;
     private readonly string _schemesDir;
     private readonly string _dictsDir;
+    private readonly string _aiDir;
     private readonly string _configPath;
     private readonly string _userDictPath;
     private readonly string _statsPath;
@@ -99,6 +103,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly LexiconStore _lexicon;
     private readonly List<ShuangpinScheme> _schemes;
     private readonly ImeEngine _engine;
+    private readonly AiPredictionService _aiService;
     private readonly KeyboardRenderer _hudRenderer;
     private readonly CandidateRenderer _candRenderer;
     private readonly SettingsWindow _settingsWindow;
@@ -117,7 +122,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public int UserLearnedCount => _lexicon.UserLearnedCount;
     public bool IsUpdatingDict => _isUpdatingDict;
     public bool IsCheckingUpdate => _isCheckingUpdate;
+    public bool IsDownloadingAi => _isDownloadingAi;
+    public string? AiDownloadStatusText => _aiDownloadStatusText;
+    public int AiDownloadPercent => _aiDownloadPercent;
     public string? AvailableAppVersion => _availableAppUpdate?.LatestVersion;
+    public AiStatusSnapshot GetAiStatus() => _aiService.GetStatusSnapshot();
+    public AiAssetsStatus GetAiAssetsStatus() => AiModelManager.GetStatus(_aiDir, _config.AiModelFileName);
     public nint LargeIconHandle => _hIconLarge;
     public nint SmallIconHandle => _hIconSmall;
 
@@ -151,6 +161,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _isSwitchingSystemIme;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
+    private bool _isDownloadingAi;
+    private int _aiDownloadPercent;
+    private string? _aiDownloadStatusText;
     private bool _showUpdateCheckResult;
     private string? _lastNotifiedVersion;
     private AppUpdateCheckResult? _availableAppUpdate;
@@ -164,6 +177,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _baseDir = AppContext.BaseDirectory;
         _schemesDir = Path.Combine(_baseDir, "schemes");
         _dictsDir = Path.Combine(_baseDir, "dicts");
+        _aiDir = Path.Combine(_baseDir, "ai");
         _configPath = Path.Combine(_baseDir, "config.json");
         _userDictPath = Path.Combine(_baseDir, "user_dict.json");
         _statsPath = Path.Combine(_baseDir, "typing_stats.json");
@@ -171,6 +185,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
         Directory.CreateDirectory(_schemesDir);
         Directory.CreateDirectory(_dictsDir);
+        Directory.CreateDirectory(_aiDir);
 
         _config = LoadConfig();
         _lexicon = new LexiconStore();
@@ -190,6 +205,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
             TraditionalChinese = _config.TraditionalChinese,
             TraditionalConverter = ToTraditionalChinese
         };
+
+        _aiService = new AiPredictionService(new LlamaCppBackend(_aiDir));
+        SyncAiConfig();
 
         _hudRenderer = new KeyboardRenderer();
         _candRenderer = new CandidateRenderer();
@@ -259,6 +277,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         RedrawHud();
         SetTimer(_hudHwnd, TimerDictUpdate, HourMs, 0);
         SetTimer(_hudHwnd, TimerSystemIme, 250, 0);
+        SetTimer(_hudHwnd, TimerAiIdleUnload, AiIdleCheckMs, 0);
         CheckScheduledDictUpdate();
         CheckScheduledAppUpdate();
 
@@ -460,7 +479,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
         var state = _engine.GetViewState();
         bool shouldShow = _config.ImeEnabled && _engine.IsChineseMode &&
-                          (state.RawInput.Length > 0 || (state.IsAssociationMode && state.Candidates.Count > 0));
+                          (state.RawInput.Length > 0 ||
+                           (state.IsAssociationMode && state.Candidates.Count > 0) ||
+                           !string.IsNullOrEmpty(state.GhostText));
 
         if (!shouldShow)
         {
@@ -606,6 +627,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         if (_engine.IsChineseMode == chinese) return;
         _engine.IsChineseMode = chinese;
         _engine.ResetInputContext();
+        _aiService.ResetContext();
         _textTransform.ResetQuotes();
         UpdateTrayTip();
         PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
@@ -1202,6 +1224,11 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 {
                     UpdateTrayTip();
                 }
+                else if (wParam == TimerAiIdleUnload)
+                {
+                    if (_aiService.CheckIdleUnload())
+                        _settingsWindow.RedrawIfVisible();
+                }
                 return 0;
 
             case WM_SYNC_SYSTEM_IME:
@@ -1227,6 +1254,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 KillTimer(hwnd, TimerAppUpdate);
                 KillTimer(hwnd, TimerSystemIme);
                 KillTimer(hwnd, TimerSystemImeSwitch);
+                KillTimer(hwnd, TimerAiIdleUnload);
+                _aiService.UnloadNow();
                 RemoveInputFocusHooks();
                 SaveConfig();
                 _lexicon.SaveUserDict(_userDictPath);
@@ -1272,6 +1301,17 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     return 0;
                 }
 
+                var ghostHit = _candRenderer.GhostHit;
+                if (ghostHit.Width > 0 && cx >= ghostHit.X && cx <= ghostHit.X + ghostHit.Width &&
+                    cy >= ghostHit.Y && cy <= ghostHit.Y + ghostHit.Height)
+                {
+                    AcceptGhostCompletion();
+                    RedrawHud();
+                    RefreshCandidateWindow();
+                    _settingsWindow.RedrawIfVisible();
+                    return 0;
+                }
+
                 foreach (var (bounds, idx) in _candRenderer.CandidateHits)
                 {
                     if (cx >= bounds.X && cx <= bounds.X + bounds.Width &&
@@ -1297,8 +1337,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
                         ptC.Y >= h.Bounds.Y && ptC.Y <= h.Bounds.Y + h.Bounds.Height);
                     var pH = _candRenderer.PrevPageHit;
                     var nH = _candRenderer.NextPageHit;
+                    var gH = _candRenderer.GhostHit;
                     if (!over && pH.Width > 0 && ptC.X >= pH.X && ptC.X <= pH.X + pH.Width && ptC.Y >= pH.Y && ptC.Y <= pH.Y + pH.Height) over = true;
                     if (!over && nH.Width > 0 && ptC.X >= nH.X && ptC.X <= nH.X + nH.Width && ptC.Y >= nH.Y && ptC.Y <= nH.Y + nH.Height) over = true;
+                    if (!over && gH.Width > 0 && ptC.X >= gH.X && ptC.X <= gH.X + gH.Width && ptC.Y >= gH.Y && ptC.Y <= gH.Y + gH.Height) over = true;
                     SetCursor(LoadCursorW(0, over ? IDC_HAND : IDC_ARROW));
                     return 1;
                 }
@@ -1380,6 +1422,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         {
             _stats.RecordKeystroke();
             _engine.ProcessChar((char)('a' + (kb.vkCode - 'A')));
+            TriggerAiForComposition();
             PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
             return 1; // swallow key
         }
@@ -1389,11 +1432,32 @@ internal sealed unsafe class ImeHostApp : IDisposable
         {
             _stats.RecordKeystroke();
             _engine.ProcessChar(';');
+            TriggerAiForComposition();
             PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
             return 1;
         }
 
+        // Tab accepts active AI ghost text completion
+        if (kb.vkCode == VK_TAB && !shiftDown && _engine.HasGhostText)
+        {
+            if (AcceptGhostCompletion())
+            {
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                return 1;
+            }
+        }
+
         var viewState = _engine.GetViewState();
+
+        // Dismiss standalone ghost text on Esc or any non-Tab key
+        if (!_engine.HasActiveComposition && !(viewState.IsAssociationMode && viewState.Candidates.Count > 0) && _engine.HasGhostText)
+        {
+            _engine.DismissGhostText();
+            _aiService.CancelPendingRequests();
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            if (kb.vkCode == VK_ESCAPE)
+                return 1;
+        }
 
         // Association mode quick digit selection (1-5)
         if (viewState.IsAssociationMode && viewState.Candidates.Count > 0)
@@ -1446,10 +1510,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 case VK_BACK:
                     _stats.RecordBackspace();
                     _engine.Backspace();
+                    TriggerAiForComposition();
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 case VK_ESCAPE:
                     _engine.Clear();
+                    _aiService.CancelPendingRequests();
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 case VK_OEM_MINUS or VK_OEM_COMMA or VK_OEM_4 or VK_PRIOR:
@@ -1474,6 +1540,17 @@ internal sealed unsafe class ImeHostApp : IDisposable
         // When NOT composing: handle Chinese punctuation & Full-Width mode
         if (!_engine.HasActiveComposition && !viewState.IsAssociationMode)
         {
+            if (kb.vkCode == VK_BACK)
+            {
+                _aiService.RecordBackspace();
+                return CallNextHookEx(_hHook, nCode, wParam, lParam);
+            }
+            if (kb.vkCode == VK_RETURN)
+            {
+                _aiService.ResetContext();
+                return CallNextHookEx(_hHook, nCode, wParam, lParam);
+            }
+
             char? ascii = TryMapVkToAscii(kb.vkCode, shiftDown);
             if (ascii.HasValue)
             {
@@ -1483,6 +1560,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     if (cnPunct is not null)
                     {
                         SendTextToInputTarget(cnPunct);
+                        _aiService.RecordCommittedText(cnPunct);
                         return 1;
                     }
                 }
@@ -1517,6 +1595,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _inputTarget = target;
         _lShiftDownAlone = false;
         _engine.ResetInputContext();
+        _aiService.ResetContext();
         _textTransform.ResetQuotes();
         PostMessageW(_hudHwnd, WM_SYNC_SYSTEM_IME, 0, 0);
         PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
@@ -1548,8 +1627,104 @@ internal sealed unsafe class ImeHostApp : IDisposable
         {
             _stats.RecordCommit(text.Length, isFirstChoice: pageIndex == 0 && index == 0);
             _stats.SaveIfDirty(_statsPath);
+            _aiService.RecordCommittedText(text);
+            if (!_engine.HasActiveComposition)
+                TriggerAiGhostAfterCommit();
+            else
+                TriggerAiForComposition();
         }
         return true;
+    }
+
+    private bool AcceptGhostCompletion()
+    {
+        string? text = _engine.AcceptGhostText();
+        if (string.IsNullOrEmpty(text)) return false;
+        if (!SendTextToInputTarget(text)) return false;
+
+        _stats.RecordCommit(text.Length, isFirstChoice: true);
+        _stats.SaveIfDirty(_statsPath);
+        _aiService.RecordGhostAccepted(text);
+        TriggerAiGhostAfterCommit();
+        return true;
+    }
+
+    private void TriggerAiForComposition()
+    {
+        if (!_config.AiEnabled || !_engine.HasActiveComposition)
+        {
+            _aiService.CancelPendingRequests();
+            return;
+        }
+
+        string raw = _engine.RawInput;
+        var topCands = _engine.GetTopCandidatesSnapshot(6);
+
+        if (_config.AiContextRerankEnabled && topCands.Count >= 2)
+        {
+            _aiService.RequestContextRerank(raw, topCands, (expectedRaw, reranked) =>
+            {
+                PostToUi(() =>
+                {
+                    if (_engine.TryApplyAiRerank(expectedRaw, reranked))
+                    {
+                        RefreshCandidateWindow();
+                        _settingsWindow.RedrawIfVisible();
+                    }
+                });
+            });
+        }
+
+        if (_config.AiGhostCompletionEnabled && topCands.Count > 0)
+        {
+            string topPreview = topCands[0].Text;
+            _aiService.RequestGhostCompletion((ctxSnap, ghost) =>
+            {
+                PostToUi(() =>
+                {
+                    if (string.Equals(_engine.RawInput, raw, StringComparison.Ordinal))
+                    {
+                        _engine.SetGhostText(ghost);
+                        RefreshCandidateWindow();
+                    }
+                });
+            }, pendingCompositionPreview: topPreview);
+        }
+    }
+
+    private void TriggerAiGhostAfterCommit()
+    {
+        if (!_config.AiEnabled || !_config.AiGhostCompletionEnabled) return;
+        string expectedCtx = _aiService.CurrentContext;
+        if (expectedCtx.Length < 2) return;
+
+        _aiService.RequestGhostCompletion((ctxSnap, ghost) =>
+        {
+            PostToUi(() =>
+            {
+                if (!_engine.HasActiveComposition &&
+                    string.Equals(_aiService.CurrentContext, expectedCtx, StringComparison.Ordinal))
+                {
+                    _engine.SetGhostText(ghost);
+                    RefreshCandidateWindow();
+                    _settingsWindow.RedrawIfVisible();
+                }
+            });
+        });
+    }
+
+    private void SyncAiConfig()
+    {
+        var assets = AiModelManager.GetStatus(_aiDir, _config.AiModelFileName);
+        _aiService.Enabled = _config.AiEnabled;
+        _aiService.ContextRerankEnabled = _config.AiContextRerankEnabled;
+        _aiService.GhostCompletionEnabled = _config.AiGhostCompletionEnabled;
+        _aiService.IdleUnloadMinutes = _config.AiIdleUnloadMinutes;
+        _aiService.TriggerDelayMs = Math.Clamp(_config.AiTriggerDelayMs, 100, 1200);
+        _aiService.Threads = _config.AiThreads;
+        _aiService.ModelPath = assets.HasModel ? assets.ModelPath : null;
+        if (!_config.AiEnabled)
+            _aiService.UnloadNow();
     }
 
     private void RemoveInputFocusHooks()
@@ -1903,6 +2078,130 @@ internal sealed unsafe class ImeHostApp : IDisposable
         }
     }
 
+    public void ToggleAiEnabledFromSettings()
+    {
+        if (!_config.AiEnabled)
+        {
+            var assets = GetAiAssetsStatus();
+            if (!assets.HasRuntime || !assets.HasModel)
+            {
+                ShowAppNotice("需要下载本地 AI 组件",
+                    "尚未检测到完整的推理引擎 (llama.dll) 或中文小模型 (.gguf)。\n\n是否立即一键下载并自动启用？",
+                    "立即下载", DownloadAiAssetsFromSettings, "取消");
+                return;
+            }
+        }
+        _config.AiEnabled = !_config.AiEnabled;
+        SyncAiConfig();
+        if (!_config.AiEnabled) _engine.DismissGhostText();
+        SaveConfig();
+        RefreshCandidateWindow();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ToggleAiRerankFromSettings()
+    {
+        _config.AiContextRerankEnabled = !_config.AiContextRerankEnabled;
+        SyncAiConfig();
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ToggleAiGhostFromSettings()
+    {
+        _config.AiGhostCompletionEnabled = !_config.AiGhostCompletionEnabled;
+        SyncAiConfig();
+        if (!_config.AiGhostCompletionEnabled) _engine.DismissGhostText();
+        SaveConfig();
+        RefreshCandidateWindow();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void SetAiIdleUnloadMinutesFromSettings(int minutes)
+    {
+        _config.AiIdleUnloadMinutes = minutes;
+        SyncAiConfig();
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void UnloadAiModelNowFromSettings()
+    {
+        _aiService.UnloadNow();
+        _engine.DismissGhostText();
+        RefreshCandidateWindow();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ImportLocalAiModelFromSettings()
+    {
+        string? filePath = ShowOpenDialog("选择本地 GGUF 模型文件", "GGUF 量化模型 (*.gguf)\0*.gguf\0所有文件 (*.*)\0*.*\0\0", _aiDir);
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+
+        var (ok, destName, err) = AiModelManager.ImportLocalModel(filePath, _aiDir);
+        if (!ok || destName is null)
+        {
+            ShowAppNotice("导入模型失败", err ?? "未知错误", "知道了", isError: true);
+            return;
+        }
+
+        _config.AiModelFileName = destName;
+        var assets = GetAiAssetsStatus();
+        if (assets.HasRuntime)
+            _config.AiEnabled = true;
+        SyncAiConfig();
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+
+        string msg = assets.HasRuntime
+            ? $"已成功导入模型：{destName}\n本地 AI 预测已自动开启！"
+            : $"已导入模型：{destName}\n请再点击“一键下载”补齐轻量推理引擎 (llama.dll，~5 MB)。";
+        ShowAppNotice("模型导入成功", msg, "知道了");
+    }
+
+    public void DownloadAiAssetsFromSettings()
+    {
+        if (_isDownloadingAi) return;
+        _isDownloadingAi = true;
+        _aiDownloadPercent = 0;
+        _aiDownloadStatusText = "正在连接镜像服务器...";
+        _settingsWindow.RedrawIfVisible();
+
+        var ct = _shutdown.Token;
+        _ = Task.Run(() =>
+        {
+            var (ok, err) = AiModelManager.DownloadRuntimeAndModelAsync(
+                _aiDir, _config.AiModelFileName,
+                (pct, msg) => PostToUi(() =>
+                {
+                    _aiDownloadPercent = pct;
+                    _aiDownloadStatusText = msg;
+                    _settingsWindow.RedrawIfVisible();
+                }), ct).GetAwaiter().GetResult();
+
+            PostToUi(() =>
+            {
+                _isDownloadingAi = false;
+                _aiDownloadStatusText = null;
+                if (ok)
+                {
+                    _config.AiEnabled = true;
+                    SyncAiConfig();
+                    SaveConfig();
+                    _settingsWindow.RedrawIfVisible();
+                    ShowAppNotice("AI 预测已就绪",
+                        "llama.cpp 推理引擎与 Qwen2.5-0.5B 中文小模型已下载并自动启用！\n\n打字时将自动体验语境重排，停顿片刻按 Tab 可一键整句续写。",
+                        "太好了");
+                }
+                else
+                {
+                    _settingsWindow.RedrawIfVisible();
+                    ShowAppNotice("AI 组件下载失败", err ?? "下载未完成，请检查网络连接后重试。", "知道了", isError: true);
+                }
+            });
+        });
+    }
+
     public void Dispose()
     {
         _shutdown.Cancel();
@@ -1913,6 +2212,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         if (_hTrayIconCnYx != 0) DestroyIcon(_hTrayIconCnYx);
         if (_hTrayIconEn != 0) DestroyIcon(_hTrayIconEn);
         if (_hTrayIconOff != 0) DestroyIcon(_hTrayIconOff);
+        _aiService.Dispose();
         _settingsWindow.Dispose();
         _hudRenderer.Dispose();
         _candRenderer.Dispose();

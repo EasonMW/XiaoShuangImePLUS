@@ -23,6 +23,8 @@ public sealed class ImeEngine
     private int _highlightIndex;
     private bool _isAssociationMode;
     private string _preeditDisplay = "";
+    private string? _ghostText;
+    private bool _isAiReranked;
 
     public ImeEngine(LexiconStore lexicon, ShuangpinScheme activeScheme)
     {
@@ -32,6 +34,9 @@ public sealed class ImeEngine
 
     public bool HasActiveComposition => _rawInput.Length > 0;
     public bool HasCandidates => _allCandidates.Count > 0;
+    public bool HasGhostText => !string.IsNullOrEmpty(_ghostText);
+    public string RawInput => _rawInput;
+    public string? GhostText => _ghostText;
 
     public void Clear()
     {
@@ -43,6 +48,8 @@ public sealed class ImeEngine
         _pageIndex = 0;
         _highlightIndex = 0;
         _isAssociationMode = false;
+        _ghostText = null;
+        _isAiReranked = false;
     }
 
     public void ResetInputContext()
@@ -65,6 +72,8 @@ public sealed class ImeEngine
     public void ProcessChar(char ch)
     {
         _isAssociationMode = false;
+        _ghostText = null;
+        _isAiReranked = false;
         _rawInput += char.ToLowerInvariant(ch);
         _pageIndex = 0;
         _highlightIndex = 0;
@@ -73,6 +82,8 @@ public sealed class ImeEngine
 
     public bool Backspace()
     {
+        _ghostText = null;
+        _isAiReranked = false;
         if (_rawInput.Length == 0)
         {
             DismissAssociation();
@@ -227,6 +238,69 @@ public sealed class ImeEngine
         return converted;
     }
 
+    public IReadOnlyList<CandidateItem> GetTopCandidatesSnapshot(int maxCount = 6)
+    {
+        if (_isAssociationMode || _allCandidates.Count == 0) return [];
+        int take = Math.Min(maxCount, _allCandidates.Count);
+        var list = new List<CandidateItem>(take);
+        for (int i = 0; i < take; i++)
+            list.Add(_allCandidates[i]);
+        return list;
+    }
+
+    public bool TryApplyAiRerank(string expectedRawInput, IReadOnlyList<CandidateItem> rerankedTop)
+    {
+        if (_isAssociationMode || _pageIndex != 0 || rerankedTop.Count == 0) return false;
+        if (!string.Equals(_rawInput, expectedRawInput, StringComparison.Ordinal)) return false;
+
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        var merged = new List<CandidateItem>(_allCandidates.Count);
+        foreach (var item in rerankedTop)
+        {
+            if (used.Add(item.Text))
+                merged.Add(item);
+        }
+        foreach (var existing in _allCandidates)
+        {
+            if (used.Add(existing.Text))
+                merged.Add(existing);
+        }
+
+        _allCandidates = merged;
+        _isAiReranked = true;
+        return true;
+    }
+
+    public void SetGhostText(string? ghostText)
+    {
+        _ghostText = string.IsNullOrWhiteSpace(ghostText) ? null : ghostText.Trim();
+    }
+
+    public void DismissGhostText()
+    {
+        _ghostText = null;
+    }
+
+    public string? AcceptGhostText()
+    {
+        if (string.IsNullOrEmpty(_ghostText)) return null;
+        string ghost = _ghostText;
+        _ghostText = null;
+
+        if (HasActiveComposition && _allCandidates.Count > 0)
+        {
+            string? committed = SelectCandidate(_highlightIndex);
+            _ghostText = null;
+            DismissAssociation();
+            string ghostOut = ApplyOutputTransform(ghost);
+            return string.IsNullOrEmpty(committed) ? ghostOut : committed + ghostOut;
+        }
+
+        DismissAssociation();
+        _lastCommittedWord = ghost;
+        return ApplyOutputTransform(ghost);
+    }
+
     public ImeViewState GetViewState() => new()
     {
         RawInput = _rawInput,
@@ -239,7 +313,9 @@ public sealed class ImeEngine
         IsAssociationMode = _isAssociationMode,
         IsChineseMode = IsChineseMode,
         ActiveSchemeName = ActiveScheme.Name,
-        InputMode = InputMode
+        InputMode = InputMode,
+        GhostText = string.IsNullOrEmpty(_ghostText) ? null : ApplyOutputTransform(_ghostText),
+        IsAiReranked = _isAiReranked
     };
 
     private void RebuildCandidates()

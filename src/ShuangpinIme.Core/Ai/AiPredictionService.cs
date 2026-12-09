@@ -1,0 +1,339 @@
+using System.Diagnostics;
+using ShuangpinIme.Core.Models;
+
+namespace ShuangpinIme.Core.Ai;
+
+public enum AiRuntimeStatus
+{
+    Disabled,
+    MissingRuntime,
+    MissingModel,
+    Standby,
+    Loading,
+    Ready,
+    Error
+}
+
+public sealed record AiStatusSnapshot(
+    AiRuntimeStatus Status,
+    bool IsModelLoaded,
+    string StatusText,
+    long LastLatencyMs,
+    int RerankCount,
+    int GhostAcceptedCount,
+    string? LastError);
+
+/// <summary>
+/// Orchestrates asynchronous local-LLM context reranking, Tab ghost-text completion,
+/// sliding context window tracking, and automatic idle model unloading.
+/// Never blocks the synchronous keystroke path.
+/// </summary>
+public sealed class AiPredictionService : IDisposable
+{
+    private readonly ILocalLlmBackend _backend;
+    private readonly AiContextWindow _context = new(maxChars: 60);
+    private readonly Lock _stateSync = new();
+
+    private CancellationTokenSource? _rerankCts;
+    private CancellationTokenSource? _ghostCts;
+    private DateTime _lastActivityUtc = DateTime.MinValue;
+    private bool _isLoading;
+    private long _lastLatencyMs;
+    private int _rerankCount;
+    private int _ghostAcceptedCount;
+    private bool _disposed;
+
+    public bool Enabled { get; set; }
+    public bool ContextRerankEnabled { get; set; } = true;
+    public bool GhostCompletionEnabled { get; set; } = true;
+    public int IdleUnloadMinutes { get; set; } = 5;
+    public int TriggerDelayMs { get; set; } = 280;
+    public int Threads { get; set; }
+    public string? ModelPath { get; set; }
+
+    public AiPredictionService(ILocalLlmBackend backend)
+    {
+        _backend = backend;
+    }
+
+    public string CurrentContext => _context.GetSnapshot();
+    public bool IsModelLoaded => _backend.IsLoaded;
+
+    public void RecordCommittedText(string? text)
+    {
+        _context.Append(text);
+    }
+
+    public void RecordGhostAccepted(string text)
+    {
+        _context.Append(text);
+        Interlocked.Increment(ref _ghostAcceptedCount);
+    }
+
+    public void RecordBackspace()
+    {
+        _context.Backspace(1);
+    }
+
+    public void ResetContext()
+    {
+        _context.Clear();
+        CancelPendingRequests();
+    }
+
+    public void CancelPendingRequests()
+    {
+        lock (_stateSync)
+        {
+            CancelAndDispose(ref _rerankCts);
+            CancelAndDispose(ref _ghostCts);
+        }
+    }
+
+    public void UnloadNow()
+    {
+        CancelPendingRequests();
+        _backend.Unload();
+    }
+
+    /// <summary>
+    /// Checks if the loaded model has been idle longer than IdleUnloadMinutes and releases weights to reclaim RAM.
+    /// Returns true if an unload actually occurred.
+    /// </summary>
+    public bool CheckIdleUnload(DateTime? utcNow = null)
+    {
+        if (!_backend.IsLoaded || IdleUnloadMinutes <= 0) return false;
+        DateTime now = utcNow ?? DateTime.UtcNow;
+        DateTime last;
+        lock (_stateSync) last = _lastActivityUtc;
+        if (last == DateTime.MinValue) return false;
+
+        if ((now - last) >= TimeSpan.FromMinutes(IdleUnloadMinutes))
+        {
+            _backend.Unload();
+            return true;
+        }
+        return false;
+    }
+
+    public AiStatusSnapshot GetStatusSnapshot()
+    {
+        if (!Enabled)
+            return new(AiRuntimeStatus.Disabled, _backend.IsLoaded, "已关闭", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, null);
+
+        if (!_backend.IsRuntimeAvailable)
+            return new(AiRuntimeStatus.MissingRuntime, false, "未安装推理引擎 (llama.dll)", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, _backend.LastError);
+
+        if (string.IsNullOrWhiteSpace(ModelPath) || !File.Exists(ModelPath))
+            return new(AiRuntimeStatus.MissingModel, false, "未下载本地小模型 (.gguf)", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, _backend.LastError);
+
+        if (_isLoading)
+            return new(AiRuntimeStatus.Loading, false, "正在加载本地模型...", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, null);
+
+        if (!string.IsNullOrEmpty(_backend.LastError) && !_backend.IsLoaded)
+            return new(AiRuntimeStatus.Error, false, "模型加载异常", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, _backend.LastError);
+
+        if (_backend.IsLoaded)
+            return new(AiRuntimeStatus.Ready, true, $"已就绪 · 上次推理 {_lastLatencyMs} ms", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, null);
+
+        return new(AiRuntimeStatus.Standby, false, "待机中（已自动释放内存，打字时按需唤醒）", _lastLatencyMs, _rerankCount, _ghostAcceptedCount, null);
+    }
+
+    /// <summary>
+    /// Asynchronously reranks Top-K candidates using the sliding context window.
+    /// Callback is only invoked when inference succeeds and wasn't superseded by newer keystrokes.
+    /// </summary>
+    public void RequestContextRerank(
+        string rawInput,
+        IReadOnlyList<CandidateItem> candidates,
+        Action<string, List<CandidateItem>> onReranked)
+    {
+        if (_disposed || !Enabled || !ContextRerankEnabled) return;
+        if (string.IsNullOrEmpty(rawInput) || rawInput.Length < 2 || candidates.Count < 2) return;
+        if (!_backend.IsRuntimeAvailable || string.IsNullOrWhiteSpace(ModelPath) || !File.Exists(ModelPath)) return;
+
+        string ctxSnapshot = _context.GetSnapshot(60);
+        if (ctxSnapshot.Length < 2) return;
+
+        // Only rerank top-6 full-consumption candidates to keep latency ultra-low (~20-60ms)
+        int topK = Math.Min(6, candidates.Count);
+        var topSlice = new List<CandidateItem>(topK);
+        var texts = new List<string>(topK);
+        for (int i = 0; i < topK; i++)
+        {
+            if (candidates[i].ConsumedLength == rawInput.Length)
+            {
+                topSlice.Add(candidates[i]);
+                texts.Add(candidates[i].Text);
+            }
+        }
+        if (topSlice.Count < 2) return;
+
+        CancellationToken ct;
+        lock (_stateSync)
+        {
+            CancelAndDispose(ref _rerankCts);
+            _rerankCts = new CancellationTokenSource();
+            ct = _rerankCts.Token;
+        }
+
+        string modelPath = ModelPath!;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!EnsureModelLoaded(modelPath)) return;
+                if (ct.IsCancellationRequested) return;
+
+                var sw = Stopwatch.StartNew();
+                double[]? llmScores = _backend.ScoreCandidates(ctxSnapshot, texts, ct);
+                sw.Stop();
+
+                if (llmScores is null || llmScores.Length != topSlice.Count || ct.IsCancellationRequested)
+                    return;
+
+                TouchActivity();
+                _lastLatencyMs = sw.ElapsedMilliseconds;
+
+                var reranked = FuseScores(topSlice, llmScores);
+                if (reranked.Count > 0 && !ct.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref _rerankCount);
+                    onReranked(rawInput, reranked);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    /// <summary>
+    /// Debounces typing pause (~280ms) and asynchronously predicts a 5-15 char Tab continuation.
+    /// </summary>
+    public void RequestGhostCompletion(Action<string, string> onGhostReady, string? pendingCompositionPreview = null)
+    {
+        if (_disposed || !Enabled || !GhostCompletionEnabled) return;
+        if (!_backend.IsRuntimeAvailable || string.IsNullOrWhiteSpace(ModelPath) || !File.Exists(ModelPath)) return;
+
+        string baseCtx = _context.GetSnapshot(60);
+        string fullCtx = string.IsNullOrEmpty(pendingCompositionPreview)
+            ? baseCtx
+            : (baseCtx + pendingCompositionPreview);
+        if (fullCtx.Length > 60) fullCtx = fullCtx[^60..];
+        if (fullCtx.Length < 2) return;
+
+        CancellationToken ct;
+        lock (_stateSync)
+        {
+            CancelAndDispose(ref _ghostCts);
+            _ghostCts = new CancellationTokenSource();
+            ct = _ghostCts.Token;
+        }
+
+        int delay = Math.Clamp(TriggerDelayMs, 0, 1500);
+        string modelPath = ModelPath!;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delay > 0)
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+
+                if (!EnsureModelLoaded(modelPath)) return;
+                if (ct.IsCancellationRequested) return;
+
+                var sw = Stopwatch.StartNew();
+                string? ghost = _backend.PredictContinuation(fullCtx, maxTokens: 16, ct);
+                sw.Stop();
+
+                if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(ghost)) return;
+
+                TouchActivity();
+                _lastLatencyMs = sw.ElapsedMilliseconds;
+                onGhostReady(fullCtx, ghost);
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    private bool EnsureModelLoaded(string modelPath)
+    {
+        if (_backend.IsLoaded && string.Equals(_backend.LoadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        _isLoading = true;
+        try
+        {
+            bool ok = _backend.TryLoad(modelPath, Threads, contextSize: 512);
+            if (ok) TouchActivity();
+            return ok;
+        }
+        finally
+        {
+            _isLoading = false;
+        }
+    }
+
+    private void TouchActivity()
+    {
+        lock (_stateSync) _lastActivityUtc = DateTime.UtcNow;
+    }
+
+    internal static List<CandidateItem> FuseScores(IReadOnlyList<CandidateItem> original, double[] llmLogProbs)
+    {
+        // Normalize both original lexicon scores and LLM log-probs to [0..1] and fuse with 70% semantic + 30% lexicon weight
+        double minLex = original.Min(c => c.Score);
+        double maxLex = original.Max(c => c.Score);
+        double lexRange = Math.Max(1e-6, maxLex - minLex);
+
+        double minLlm = llmLogProbs.Min();
+        double maxLlm = llmLogProbs.Max();
+        double llmRange = Math.Max(1e-6, maxLlm - minLlm);
+
+        var scored = new List<(CandidateItem Item, double Fused, double LlmScore)>(original.Count);
+        for (int i = 0; i < original.Count; i++)
+        {
+            double lexNorm = (original[i].Score - minLex) / lexRange;
+            double llmNorm = (llmLogProbs[i] - minLlm) / llmRange;
+            double fused = llmNorm * 0.72 + lexNorm * 0.28;
+            scored.Add((original[i], fused, llmLogProbs[i]));
+        }
+
+        scored.Sort((a, b) => b.Fused.CompareTo(a.Fused));
+
+        var result = new List<CandidateItem>(scored.Count);
+        for (int i = 0; i < scored.Count; i++)
+        {
+            var src = scored[i].Item;
+            result.Add(new CandidateItem
+            {
+                Text = src.Text,
+                PinyinDisplay = src.PinyinDisplay,
+                ShapeCode = src.ShapeCode,
+                SourceTag = i == 0 && src.Text != original[0].Text ? "AI" : src.SourceTag,
+                Score = src.Score + (scored[i].Fused * 100.0),
+                ConsumedLength = src.ConsumedLength
+            });
+        }
+        return result;
+    }
+
+    private static void CancelAndDispose(ref CancellationTokenSource? cts)
+    {
+        if (cts is null) return;
+        try { cts.Cancel(); } catch { }
+        try { cts.Dispose(); } catch { }
+        cts = null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CancelPendingRequests();
+        _backend.Dispose();
+    }
+}

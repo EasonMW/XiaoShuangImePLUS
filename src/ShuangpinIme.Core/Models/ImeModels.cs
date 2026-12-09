@@ -126,6 +126,12 @@ public sealed class ImeViewState
 
     [JsonPropertyName("inputMode")]
     public InputMode InputMode { get; set; }
+
+    [JsonPropertyName("ghostText")]
+    public string? GhostText { get; set; }
+
+    [JsonPropertyName("isAiReranked")]
+    public bool IsAiReranked { get; set; }
 }
 
 public sealed class UserDictEntry
@@ -216,6 +222,27 @@ public sealed class AppConfig
 
     [JsonPropertyName("traditionalChinese")]
     public bool TraditionalChinese { get; set; } = false;
+
+    [JsonPropertyName("aiEnabled")]
+    public bool AiEnabled { get; set; } = false;
+
+    [JsonPropertyName("aiContextRerankEnabled")]
+    public bool AiContextRerankEnabled { get; set; } = true;
+
+    [JsonPropertyName("aiGhostCompletionEnabled")]
+    public bool AiGhostCompletionEnabled { get; set; } = true;
+
+    [JsonPropertyName("aiIdleUnloadMinutes")]
+    public int AiIdleUnloadMinutes { get; set; } = 5;
+
+    [JsonPropertyName("aiTriggerDelayMs")]
+    public int AiTriggerDelayMs { get; set; } = 280;
+
+    [JsonPropertyName("aiModelFileName")]
+    public string AiModelFileName { get; set; } = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
+
+    [JsonPropertyName("aiThreads")]
+    public int AiThreads { get; set; } = 0;
 }
 
 public sealed class AppReleaseManifest

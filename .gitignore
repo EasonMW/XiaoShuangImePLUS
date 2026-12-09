@@ -15,8 +15,10 @@ dicts/*.yaml
 dicts/*.scel
 dicts/lexicon.bin
 
-# Installer binaries
+# Installer binaries & local AI models/runtimes
 installer/output/
+/ai/
+*.gguf
 
 # Legacy standalone overlay prototype at root
 /Program.cs
