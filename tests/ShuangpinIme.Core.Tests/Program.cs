@@ -147,8 +147,8 @@ finally
 
 byte[] updateContent = "ordinary update test data"u8.ToArray();
 string updateHash = Convert.ToHexString(SHA256.HashData(updateContent));
-const string releasePage = "https://github.com/EasonMW/XiaoShuangIme/releases/tag/v1.7.1";
-const string versionedManifest = "https://github.com/EasonMW/XiaoShuangIme/releases/download/v1.7.1/update.json";
+const string releasePage = "https://github.com/EasonMW/XiaoShuangImePLUS/releases/tag/v1.7.1";
+const string versionedManifest = "https://github.com/EasonMW/XiaoShuangImePLUS/releases/download/v1.7.1/update.json";
 const string latestManifest = AppUpdater.ReleasesUrl + "/download/update.json";
 
 int apiCalls = 0;
@@ -168,7 +168,7 @@ using (var withManifest = new HttpClient(new TestUpdateServer(request =>
 {
     var update = await AppUpdater.CheckForUpdateAsync(withManifest, "1.7.0");
     Assert(update.Success && update.HasUpdate && update.CanInstall && update.InstallerSha256 == updateHash &&
-        update.ReleasePageUrl == releasePage && update.DownloadUrl.EndsWith("/v1.7.1/XiaoShuangIme_Setup_1.7.1.exe") &&
+        update.ReleasePageUrl == releasePage && update.DownloadUrl.EndsWith("/v1.7.1/XiaoShuangImePLUS_Setup_1.7.1.exe") &&
         apiCalls == 0, "使用 GitHub Release 清单检测和校验升级，无需 API 配额");
     var current = await AppUpdater.CheckForUpdateAsync(withManifest, "1.7.1");
     Assert(current.Success && !current.HasUpdate, "升级到同一版本后不再提示更新");
@@ -192,7 +192,7 @@ using (var official = new HttpClient(new TestUpdateServer(request =>
         : request.RequestUri.Host == "api.github.com" ? new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent($$"""
-                {"tag_name":"v1.7.1","assets":[{"name":"XiaoShuangIme_Setup_1.7.1.exe","digest":"sha256:{{updateHash}}","size":{{updateContent.Length}}}]}
+                {"tag_name":"v1.7.1","assets":[{"name":"XiaoShuangImePLUS_Setup_1.7.1.exe","digest":"sha256:{{updateHash}}","size":{{updateContent.Length}}}]}
                 """),
         }
         : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(updateContent) })))

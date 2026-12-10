@@ -5,17 +5,17 @@
 #define MyAppExeName "XiaoShuangIme.exe"
 
 [Setup]
-AppId={{8E7B9C3D-4A21-4F6B-9D82-5F1A2B3C4D5E}
+AppId={{B4F2A91E-7C38-4D15-A6E2-91F0C8D4E2B7}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\Programs\XiaoShuangIme
+DefaultDirName={localappdata}\Programs\XiaoShuangImePLUS
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=output
-OutputBaseFilename=XiaoShuangIme_Setup_{#MyAppVersion}
+OutputBaseFilename=XiaoShuangImePLUS_Setup_{#MyAppVersion}
 SetupIconFile=..\src\ShuangpinIme.Windows\Assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -45,7 +45,7 @@ Name: "{group}\卸载{#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "XiaoShuangIme"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "XiaoShuangImePLUS"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即运行{#MyAppName}"; Flags: nowait postinstall

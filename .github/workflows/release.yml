@@ -1,4 +1,4 @@
-name: Release XiaoShuangIme
+name: Release XiaoShuangIme PLUS
 
 on:
   push:
@@ -84,7 +84,7 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $metadata = Get-Content version.json -Raw | ConvertFrom-Json
-          $installer = Get-Item -LiteralPath "installer/output/XiaoShuangIme_Setup_$env:APP_VERSION.exe"
+          $installer = Get-Item -LiteralPath "installer/output/XiaoShuangImePLUS_Setup_$env:APP_VERSION.exe"
           $app = Get-Item -LiteralPath 'src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe'
           if (([version]$app.VersionInfo.FileVersion).ToString(3) -ne $env:APP_VERSION) {
             throw "Generated executable version $($app.VersionInfo.FileVersion) does not match $env:APP_VERSION."
@@ -101,7 +101,7 @@ jobs:
         uses: softprops/action-gh-release@v3.0.5
         with:
           files: |
-            installer/output/XiaoShuangIme_Setup_${{ steps.version.outputs.version }}.exe
+            installer/output/XiaoShuangImePLUS_Setup_${{ steps.version.outputs.version }}.exe
             src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe
             installer/output/update.json
           fail_on_unmatched_files: true

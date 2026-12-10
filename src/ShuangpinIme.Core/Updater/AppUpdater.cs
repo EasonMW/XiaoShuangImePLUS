@@ -25,7 +25,7 @@ public sealed record AppUpdateCheckResult(
 public static class AppUpdater
 {
     public const string RepoOwner = "EasonMW";
-    public const string RepoName = "XiaoShuangIme";
+    public const string RepoName = "XiaoShuangImePLUS";
     public const string ReleasesUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
 
     private const string ReleasesApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
@@ -176,7 +176,7 @@ public static class AppUpdater
         ];
         var workDir = Directory.CreateTempSubdirectory("XiaoShuangIme-update-");
         string partialPath = Path.Combine(workDir.FullName, "installer.download");
-        string installerPath = Path.Combine(workDir.FullName, "XiaoShuangIme_Setup.exe");
+        string installerPath = Path.Combine(workDir.FullName, "XiaoShuangImePLUS_Setup.exe");
         string? lastError = null;
         try
         {
@@ -256,7 +256,7 @@ public static class AppUpdater
         status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
             or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
 
-    private static string GetInstallerName(Version version) => $"XiaoShuangIme_Setup_{version}.exe";
+    private static string GetInstallerName(Version version) => $"XiaoShuangImePLUS_Setup_{version}.exe";
 
     private static bool IsSha256(string? hex) => hex is { Length: 64 } && hex.All(Uri.IsHexDigit);
 
