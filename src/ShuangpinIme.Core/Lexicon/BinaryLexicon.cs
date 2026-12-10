@@ -67,7 +67,22 @@ internal sealed unsafe class BinaryLexicon : IDisposable
 
     public string? GetShapeCode(string word) => _shapes.GetValueOrDefault(word);
 
-    public static BinaryLexicon? TryOpen(string binPath, long expectedFingerprint)
+    private bool TryGetStringBytes(uint offset, ushort length, out ReadOnlySpan<byte> bytes)
+    {
+        if ((long)offset + length > _header.EntriesOffset - _header.StringPoolOffset)
+        {
+            bytes = default;
+            return false;
+        }
+
+        bytes = new ReadOnlySpan<byte>(_basePtr + _header.StringPoolOffset + offset, length);
+        return true;
+    }
+
+    private bool FitsEntryTable(KeyRecord key) =>
+        (long)key.FirstEntryIdx + key.EntryCount <= (_header.PinyinKeysOffset - _header.EntriesOffset) / sizeof(EntryRecord);
+
+    public static BinaryLexicon? TryOpen(string binPath, long? expectedFingerprint = null)
     {
         if (!File.Exists(binPath)) return null;
         var lexicon = new BinaryLexicon();
@@ -83,7 +98,19 @@ internal sealed unsafe class BinaryLexicon : IDisposable
             lexicon._basePtr = ptr;
 
             var hdr = *(Header*)ptr;
-            if (hdr.Magic != Magic || hdr.Version != FormatVersion || hdr.Fingerprint != expectedFingerprint ||
+            if (hdr.Magic != Magic || hdr.Version != FormatVersion ||
+                (expectedFingerprint.HasValue && hdr.Fingerprint != expectedFingerprint.Value) ||
+                hdr.PinyinKeyCount < 0 || hdr.InitialsKeyCount < 0 || hdr.WubiKeyCount < 0 ||
+                hdr.PinyinEntryCount < 0 || hdr.InitialsEntryCount < 0 || hdr.WubiEntryCount < 0 ||
+                hdr.StringPoolOffset != sizeof(Header) || hdr.EntriesOffset < hdr.StringPoolOffset ||
+                hdr.EntriesOffset > fi.Length || hdr.EntriesOffset - hdr.StringPoolOffset > uint.MaxValue ||
+                hdr.PinyinKeysOffset - hdr.EntriesOffset !=
+                    ((long)hdr.PinyinEntryCount + hdr.InitialsEntryCount + hdr.WubiEntryCount) * sizeof(EntryRecord) ||
+                hdr.InitialsKeysOffset - hdr.PinyinKeysOffset != (long)hdr.PinyinKeyCount * sizeof(KeyRecord) ||
+                hdr.WubiKeysOffset - hdr.InitialsKeysOffset != (long)hdr.InitialsKeyCount * sizeof(KeyRecord) ||
+                hdr.ShapesOffset - hdr.WubiKeysOffset != (long)hdr.WubiKeyCount * sizeof(KeyRecord) ||
+                hdr.PinyinKeysOffset < hdr.EntriesOffset || hdr.InitialsKeysOffset < hdr.PinyinKeysOffset ||
+                hdr.WubiKeysOffset < hdr.InitialsKeysOffset || hdr.ShapesOffset < hdr.WubiKeysOffset ||
                 hdr.ShapesOffset < sizeof(Header) || hdr.ShapesOffset > fi.Length ||
                 hdr.ShapeCount < 0 || hdr.ShapeCount > (fi.Length - hdr.ShapesOffset) / 2)
             {
@@ -252,27 +279,26 @@ internal sealed unsafe class BinaryLexicon : IDisposable
         // Wildcard 'z' search over Wubi keys
         KeyRecord* keys = (KeyRecord*)(_basePtr + _header.WubiKeysOffset);
         EntryRecord* entries = (EntryRecord*)(_basePtr + _header.EntriesOffset);
-        byte* pool = _basePtr + _header.StringPoolOffset;
         int targetLen = codePrefix.Length;
 
         for (int i = 0; i < _header.WubiKeyCount && dest.Count < limit; i++)
         {
-            if (keys[i].StrLen != targetLen) continue;
-            byte* kPtr = pool + keys[i].StrOffset;
+            KeyRecord key = keys[i];
+            if (key.StrLen != targetLen || !TryGetStringBytes(key.StrOffset, key.StrLen, out var keyBytes) ||
+                !FitsEntryTable(key)) continue;
             bool match = true;
             for (int c = 0; c < targetLen; c++)
             {
-                if (codePrefix[c] != 'z' && kPtr[c] != (byte)codePrefix[c]) { match = false; break; }
+                if (codePrefix[c] != 'z' && keyBytes[c] != (byte)codePrefix[c]) { match = false; break; }
             }
             if (!match) continue;
 
-            string codeStr = Encoding.UTF8.GetString(kPtr, targetLen);
-            uint first = keys[i].FirstEntryIdx;
-            uint cnt = keys[i].EntryCount;
-            for (uint j = 0; j < cnt && dest.Count < limit; j++)
+            string codeStr = Encoding.UTF8.GetString(keyBytes);
+            for (uint j = 0; j < key.EntryCount && dest.Count < limit; j++)
             {
-                var er = entries[first + j];
-                string word = Encoding.UTF8.GetString(pool + er.WordOffset, er.WordLen);
+                var er = entries[key.FirstEntryIdx + j];
+                if (!TryGetStringBytes(er.WordOffset, er.WordLen, out var wordBytes)) continue;
+                string word = Encoding.UTF8.GetString(wordBytes);
                 dest.Add((codeStr, new WordEntry(word, er.Freq)));
             }
         }
@@ -287,23 +313,24 @@ internal sealed unsafe class BinaryLexicon : IDisposable
         Encoding.UTF8.GetBytes(key, keyBytes);
 
         KeyRecord* keys = (KeyRecord*)(_basePtr + keysOffset);
-        byte* pool = _basePtr + _header.StringPoolOffset;
 
         int lo = 0, hi = keyCount - 1;
         while (lo <= hi)
         {
             int mid = lo + ((hi - lo) >> 1);
             var rec = keys[mid];
-            var midSpan = new ReadOnlySpan<byte>(pool + rec.StrOffset, rec.StrLen);
+            if (!TryGetStringBytes(rec.StrOffset, rec.StrLen, out var midSpan)) return;
             int cmp = midSpan.SequenceCompareTo(keyBytes);
             if (cmp == 0)
             {
+                if (!FitsEntryTable(rec)) return;
                 EntryRecord* entries = (EntryRecord*)(_basePtr + _header.EntriesOffset);
                 int take = (int)Math.Min(rec.EntryCount, (uint)maxTake);
                 for (int i = 0; i < take; i++)
                 {
                     var er = entries[rec.FirstEntryIdx + (uint)i];
-                    string word = Encoding.UTF8.GetString(pool + er.WordOffset, er.WordLen);
+                    if (!TryGetStringBytes(er.WordOffset, er.WordLen, out var wordBytes)) continue;
+                    string word = Encoding.UTF8.GetString(wordBytes);
                     string? shape = charShapes is not null && word.Length == 1
                         ? GetShapeCode(word) ?? charShapes.GetValueOrDefault(word) : null;
                     dest.Add(new WordEntry(word, er.Freq, shape));
@@ -328,14 +355,13 @@ internal sealed unsafe class BinaryLexicon : IDisposable
 
         KeyRecord* keys = (KeyRecord*)(_basePtr + keysOffset);
         EntryRecord* entries = (EntryRecord*)(_basePtr + _header.EntriesOffset);
-        byte* pool = _basePtr + _header.StringPoolOffset;
 
         // Lower-bound binary search
         int lo = 0, hi = keyCount;
         while (lo < hi)
         {
             int mid = lo + ((hi - lo) >> 1);
-            var midSpan = new ReadOnlySpan<byte>(pool + keys[mid].StrOffset, keys[mid].StrLen);
+            if (!TryGetStringBytes(keys[mid].StrOffset, keys[mid].StrLen, out var midSpan)) return;
             if (midSpan.SequenceCompareTo(prefixBytes) < 0) lo = mid + 1;
             else hi = mid;
         }
@@ -343,17 +369,19 @@ internal sealed unsafe class BinaryLexicon : IDisposable
         for (int i = lo; i < keyCount && dest.Count < limit; i++)
         {
             var rec = keys[i];
-            var curSpan = new ReadOnlySpan<byte>(pool + rec.StrOffset, rec.StrLen);
+            if (!TryGetStringBytes(rec.StrOffset, rec.StrLen, out var curSpan)) return;
             if (!curSpan.StartsWith(prefixBytes)) break;
             if (skipExact && curSpan.Length == prefixBytes.Length) continue;
             if (matchSameSyllableCount && curSpan[prefixBytes.Length..].Contains((byte)' ')) continue;
 
+            if (!FitsEntryTable(rec)) continue;
             string keyStr = Encoding.UTF8.GetString(curSpan);
             uint cnt = Math.Min(rec.EntryCount, 2u);
             for (uint j = 0; j < cnt && dest.Count < limit; j++)
             {
                 var er = entries[rec.FirstEntryIdx + j];
-                string word = Encoding.UTF8.GetString(pool + er.WordOffset, er.WordLen);
+                if (!TryGetStringBytes(er.WordOffset, er.WordLen, out var wordBytes)) continue;
+                string word = Encoding.UTF8.GetString(wordBytes);
                 string? shape = charShapes is not null && word.Length == 1
                     ? GetShapeCode(word) ?? charShapes.GetValueOrDefault(word) : null;
                 dest.Add((keyStr, new WordEntry(word, er.Freq, shape)));

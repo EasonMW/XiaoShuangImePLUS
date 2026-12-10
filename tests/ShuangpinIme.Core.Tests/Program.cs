@@ -144,6 +144,49 @@ try
     }
     Assert(await lookups && cachedLexicon.LookupExact("ci ku ce shi").Any(e => e.Text == "词库测试"),
         "词库重建期间仍可查询，完成后新词生效");
+
+    string binaryOnlyDirectory = Path.Combine(regressionDir.FullName, "binary-only");
+    Directory.CreateDirectory(binaryOnlyDirectory);
+    try
+    {
+        string binaryPath = Path.Combine(binaryOnlyDirectory, "lexicon.bin");
+        File.Copy(Path.Combine(regressionDir.FullName, "lexicon.bin"), binaryPath);
+        File.SetAttributes(binaryPath, FileAttributes.ReadOnly);
+        string grammarPath = Path.Combine(binaryOnlyDirectory, "test.gram");
+        var grammar = new byte[48];
+        "Rime::Grammar/1.0"u8.CopyTo(grammar);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(grammar.AsSpan(36), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(grammar.AsSpan(40), 4);
+        File.WriteAllBytes(grammarPath, grammar);
+
+        using var binaryOnly = new LexiconStore();
+        Assert(binaryOnly.LoadBinaryCache(binaryPath, grammarPath) >= 2 && binaryOnly.LoadedExternalFiles == 1 &&
+            binaryOnly.LookupExact("ci ku ce shi").Any(e => e.Text == "词库测试") &&
+            binaryOnly.GetShapeCode("龘") == "zz" && binaryOnly.NgramModel.HasRimeGrammar,
+            "预编译只读词库和可选语法模型可脱离源词库加载");
+
+        string brokenPath = Path.Combine(binaryOnlyDirectory, "broken.bin");
+        byte[] brokenCache = File.ReadAllBytes(binaryPath);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(brokenCache.AsSpan(48), long.MaxValue);
+        File.WriteAllBytes(brokenPath, brokenCache);
+        Assert(binaryOnly.LoadBinaryCache(brokenPath) == 0 &&
+            binaryOnly.LoadBinaryCache(Path.Combine(binaryOnlyDirectory, "missing.bin")) == 0 &&
+            binaryOnly.LookupExact("ci ku ce shi").Any(e => e.Text == "词库测试") && binaryOnly.NgramModel.HasRimeGrammar,
+            "错误或缺失的预编译词库不替换已有映射");
+
+        using var noGrammar = new LexiconStore();
+        Assert(noGrammar.LoadBinaryCache(binaryPath) >= 2 && !noGrammar.NgramModel.HasRimeGrammar &&
+            Directory.GetFiles(binaryOnlyDirectory).Length == 3, "可单独加载预编译词库，且不在目录中生成缓存");
+    }
+    finally
+    {
+        foreach (string file in Directory.GetFiles(binaryOnlyDirectory))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+            File.Delete(file);
+        }
+        Directory.Delete(binaryOnlyDirectory);
+    }
 }
 finally
 {

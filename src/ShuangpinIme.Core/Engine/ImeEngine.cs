@@ -11,6 +11,7 @@ public sealed class ImeEngine
     public InputMode InputMode { get; set; } = InputMode.HybridShuangpinAndQuanpin;
     public int PageSize { get; set; } = 5;
     public bool IsChineseMode { get; set; } = true;
+    public bool LearnFromCommits { get; set; } = true;
     public bool TraditionalChinese { get; set; } = false;
     public Func<string, string>? TraditionalConverter { get; set; }
 
@@ -167,8 +168,11 @@ public sealed class ImeEngine
 
         // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
         int boost = globalIdx > 0 ? 3 : 1;
-        Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost, _prev2CommittedWord);
-        _lastCommitLearning = (committed, chosen.PinyinDisplay, _lastCommittedWord, _prev2CommittedWord, boost);
+        if (LearnFromCommits)
+        {
+            Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost, _prev2CommittedWord);
+            _lastCommitLearning = (committed, chosen.PinyinDisplay, _lastCommittedWord, _prev2CommittedWord, boost);
+        }
         _prev2CommittedWord = _lastCommittedWord;
         _lastCommittedWord = committed;
 
@@ -183,7 +187,7 @@ public sealed class ImeEngine
         if (_isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length)
         {
             // Automatic phrase learning: if user assembled a multi-part phrase (2..8 chars), learn it!
-            if (_pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 8 &&
+            if (LearnFromCommits && _pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 8 &&
                 _pendingPhraseText != committed && !string.IsNullOrWhiteSpace(_pendingPhrasePinyin))
             {
                 Lexicon.RecordCommit(_pendingPhraseText, _pendingPhrasePinyin, null, boostWeight: 3);

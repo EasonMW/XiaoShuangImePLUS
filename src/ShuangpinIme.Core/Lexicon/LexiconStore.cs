@@ -510,6 +510,33 @@ public sealed class LexiconStore : IDisposable
     public void UnloadWubi() { }
 
     /// <summary>
+    /// Maps a prebuilt lexicon without reading source dictionaries or creating a cache.
+    /// Returns the mapped entry count, or zero if the file cannot be opened.
+    /// An optional prebuilt Rime grammar is loaded independently of dictionary lookup.
+    /// </summary>
+    public int LoadBinaryCache(string lexiconBinPath, string? grammarPath = null)
+    {
+        string binPath = Path.GetFullPath(lexiconBinPath);
+        lock (_cacheBuildLock)
+        {
+            var opened = BinaryLexicon.TryOpen(binPath);
+            lock (_mappingLock)
+            {
+                if (opened is null)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    return 0;
+                }
+
+                int count = ReplaceMapping(opened, binPath, sourceFileCount: 1);
+                if (grammarPath is not null)
+                    NgramModel.LoadRimeGrammar(grammarPath);
+                return count;
+            }
+        }
+    }
+
+    /// <summary>
     /// Opens or builds the zero-GC memory-mapped binary cache (dicts/lexicon.bin) for all dictionaries in dictsDirectory.
     /// </summary>
     public int LoadDirectory(string dictsDirectory, bool loadWubiImmediately = false)
