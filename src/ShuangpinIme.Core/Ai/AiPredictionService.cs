@@ -284,39 +284,57 @@ public sealed class AiPredictionService : IDisposable
 
     internal static List<CandidateItem> FuseScores(IReadOnlyList<CandidateItem> original, double[] llmLogProbs)
     {
-        // Normalize both original lexicon scores and LLM log-probs to [0..1] and fuse with 70% semantic + 30% lexicon weight
-        double minLex = original.Min(c => c.Score);
-        double maxLex = original.Max(c => c.Score);
-        double lexRange = Math.Max(1e-6, maxLex - minLex);
+        if (original.Count < 2 || llmLogProbs.Length != original.Count)
+            return [];
 
-        double minLlm = llmLogProbs.Min();
-        double maxLlm = llmLogProbs.Max();
-        double llmRange = Math.Max(1e-6, maxLlm - minLlm);
+        // Protect user-learned top candidate from being overridden unless semantic advantage is overwhelming
+        double baseLlm = llmLogProbs[0];
+        double baseLex = original[0].Score;
+        bool topIsUserLearned = original[0].SourceTag == "自学习";
 
-        var scored = new List<(CandidateItem Item, double Fused, double LlmScore)>(original.Count);
-        for (int i = 0; i < original.Count; i++)
+        // Find the strongest semantic candidate relative to the current top candidate.
+        // llmLogProbs are true joint log-probabilities: a +2.0 delta means e^2.0 (~7.4x) more probable in context.
+        double minPromoteDelta = topIsUserLearned ? 4.0 : 1.8;
+        int bestPromoteIdx = -1;
+        double bestPromoteComposite = double.NegativeInfinity;
+
+        for (int i = 1; i < original.Count; i++)
         {
-            double lexNorm = (original[i].Score - minLex) / lexRange;
-            double llmNorm = (llmLogProbs[i] - minLlm) / llmRange;
-            double fused = llmNorm * 0.72 + lexNorm * 0.28;
-            scored.Add((original[i], fused, llmLogProbs[i]));
+            double deltaLlm = llmLogProbs[i] - baseLlm;
+            if (deltaLlm < minPromoteDelta) continue;
+
+            // Do not promote extreme low-frequency/noise candidates far below top lexicon score
+            double lexGap = baseLex - original[i].Score;
+            if (lexGap > 90.0 && deltaLlm < 5.0) continue;
+
+            double composite = deltaLlm - Math.Max(0.0, lexGap) * 0.035;
+            if (composite > 1.2 && composite > bestPromoteComposite)
+            {
+                bestPromoteComposite = composite;
+                bestPromoteIdx = i;
+            }
         }
 
-        scored.Sort((a, b) => b.Fused.CompareTo(a.Fused));
+        // If the original top candidate already fits the context well, do NOT shuffle or hijack selection!
+        if (bestPromoteIdx < 0)
+            return [];
 
-        var result = new List<CandidateItem>(scored.Count);
-        for (int i = 0; i < scored.Count; i++)
+        var result = new List<CandidateItem>(original.Count);
+        var promoted = original[bestPromoteIdx];
+        result.Add(new CandidateItem
         {
-            var src = scored[i].Item;
-            result.Add(new CandidateItem
-            {
-                Text = src.Text,
-                PinyinDisplay = src.PinyinDisplay,
-                ShapeCode = src.ShapeCode,
-                SourceTag = i == 0 && src.Text != original[0].Text ? "AI" : src.SourceTag,
-                Score = src.Score + (scored[i].Fused * 100.0),
-                ConsumedLength = src.ConsumedLength
-            });
+            Text = promoted.Text,
+            PinyinDisplay = promoted.PinyinDisplay,
+            ShapeCode = promoted.ShapeCode,
+            SourceTag = "AI",
+            Score = baseLex + 10.0,
+            ConsumedLength = promoted.ConsumedLength
+        });
+
+        for (int i = 0; i < original.Count; i++)
+        {
+            if (i == bestPromoteIdx) continue;
+            result.Add(original[i]);
         }
         return result;
     }

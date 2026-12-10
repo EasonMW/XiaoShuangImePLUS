@@ -458,6 +458,17 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
 
         Assert(LlamaCppBackend.CleanContinuation("，测试一下续写效果很好哈哈哈哈哈哈哈哈") == "测试一下续写效果很好哈哈哈哈哈",
             "续写文本清洗前导标点并限制长度");
+        Assert(LlamaCppBackend.CountMeaningfulChars("吗？") < 3 && LlamaCppBackend.CountMeaningfulChars("公园散步。") >= 3,
+            "过滤无价值的过短续写尾巴（如仅 1-2 字）");
+
+        // Regression test: when top candidate already fits context best, FuseScores must NOT shuffle or hijack it
+        var alreadyGood = new List<CandidateItem>
+        {
+            new() { Text = "之类的", PinyinDisplay = "zhi lei de", Score = 150, ConsumedLength = 7 },
+            new() { Text = "直溜儿的", PinyinDisplay = "zhi liu er de", Score = 80, ConsumedLength = 7 }
+        };
+        var noShuffle = AiPredictionService.FuseScores(alreadyGood, [-12.34, -28.76]);
+        Assert(noShuffle.Count == 0, "原首候选已契合语境时 AI 不得乱重排劫持候选");
     }
     finally
     {

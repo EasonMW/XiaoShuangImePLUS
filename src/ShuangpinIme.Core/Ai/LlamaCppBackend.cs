@@ -197,7 +197,10 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
                     }
                 }
 
-                scores[i] = totalLogProb / candTokens.Length;
+                // Use true joint conditional log-probability log P(cand | context).
+                // NEVER divide by candTokens.Length: multi-token rare phrases get artificially inflated
+                // per-token scores compared to single-token common words in BPE tokenizers.
+                scores[i] = totalLogProb;
             }
 
             return scores;
@@ -295,7 +298,8 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
             }
 
             string result = CleanContinuation(sb.ToString());
-            return result.Length >= 2 ? result : null;
+            // Require at least 3 meaningful characters so Tab completion genuinely saves keystrokes
+            return CountMeaningfulChars(result) >= 3 ? result : null;
         }
     }
 
@@ -390,6 +394,17 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
         s = s.TrimStart(' ', '\t', '，', ',', '：', ':', '、');
         if (s.Length > 15) s = s[..15];
         return s.Trim();
+    }
+
+    internal static int CountMeaningfulChars(string text)
+    {
+        int count = 0;
+        foreach (char ch in text)
+        {
+            if (char.IsLetterOrDigit(ch) || ch >= 0x4E00 && ch <= 0x9FFF)
+                count++;
+        }
+        return count;
     }
 
     public void Dispose()
