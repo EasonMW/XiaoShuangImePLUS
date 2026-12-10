@@ -503,6 +503,8 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
             aiEng.GetViewState().IsAssociationMode &&
             aiEng.GetViewState().Candidates.Any(c => c.Text == "代码" && c.SourceTag == "AI联想"),
             "AI 语境联想无缝融合进联想候选栏");
+        Assert(!aiEng.TryApplyAiAssociations("非常流畅", ["非常流畅", "流畅", "非常", "非常流畅啊"]),
+            "AI 联想自动过滤与刚输入词相同、重复前缀或子串的无效词");
     }
     finally
     {

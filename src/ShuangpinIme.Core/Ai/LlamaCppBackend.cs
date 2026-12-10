@@ -410,6 +410,9 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
                 string piece = Encoding.UTF8.GetString(pieceBuf[..nBytes]).Trim();
                 if (!IsCleanChineseAssociationWord(piece)) continue;
                 if (trimmed.EndsWith(piece, StringComparison.Ordinal)) continue;
+                // Avoid echoing a word that already appeared at the very tail of the context
+                string tail = trimmed.Length > 6 ? trimmed[^6..] : trimmed;
+                if (piece.Length >= 2 && tail.Contains(piece, StringComparison.Ordinal)) continue;
                 if (!seen.Add(piece)) continue;
 
                 if (piece.Length >= 2)

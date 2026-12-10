@@ -211,7 +211,9 @@ public sealed class ImeEngine
 
     private void TriggerAssociation(string committedWord)
     {
-        var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2, _prev2CommittedWord);
+        var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2, _prev2CommittedWord)
+            .Where(x => !IsRedundantAssociation(committedWord, x.Word))
+            .ToList();
         if (nextWords.Count == 0) return;
 
         _allCandidates = nextWords.Select(x => new CandidateItem
@@ -311,7 +313,8 @@ public sealed class ImeEngine
         double score = 900.0;
         foreach (var word in aiWords)
         {
-            if (string.IsNullOrWhiteSpace(word) || !used.Add(word)) continue;
+            if (string.IsNullOrWhiteSpace(word) || IsRedundantAssociation(expectedLastCommitted, word) || !used.Add(word))
+                continue;
             merged.Add(new CandidateItem
             {
                 Text = word,
@@ -332,6 +335,23 @@ public sealed class ImeEngine
         _pageIndex = 0;
         _highlightIndex = 0;
         return true;
+    }
+
+    internal static bool IsRedundantAssociation(string committedWord, string candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate)) return true;
+        if (string.IsNullOrWhiteSpace(committedWord)) return false;
+
+        // Exact repeat (e.g. "问题" -> "问题")
+        if (string.Equals(candidate, committedWord, StringComparison.Ordinal)) return true;
+        // Stuttering prefix repeat (e.g. "问题" -> "问题解决")
+        if (candidate.StartsWith(committedWord, StringComparison.Ordinal)) return true;
+        // Trailing substring repeat (e.g. "输入法" -> "法" or "入法")
+        if (committedWord.EndsWith(candidate, StringComparison.Ordinal)) return true;
+        // Leading substring repeat (e.g. "我们" -> "我")
+        if (committedWord.StartsWith(candidate, StringComparison.Ordinal)) return true;
+
+        return false;
     }
 
     public void SetGhostText(string? ghostText)
