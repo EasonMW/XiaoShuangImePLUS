@@ -271,6 +271,54 @@ public sealed class ImeEngine
         return true;
     }
 
+    public bool TryApplyAiAssociations(string expectedLastCommitted, IReadOnlyList<string> aiWords)
+    {
+        if (HasActiveComposition || aiWords.Count == 0) return false;
+        if (!string.Equals(_lastCommittedWord, expectedLastCommitted, StringComparison.Ordinal)) return false;
+
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        var merged = new List<CandidateItem>(PageSize * 2);
+
+        // Keep top personal/lexicon associations first (at most 2) so personal habits stay prioritized
+        if (_isAssociationMode)
+        {
+            foreach (var existing in _allCandidates)
+            {
+                if (existing.SourceTag == "AI联想") continue;
+                if (used.Add(existing.Text))
+                {
+                    merged.Add(existing);
+                    if (merged.Count >= 2) break;
+                }
+            }
+        }
+
+        double score = 900.0;
+        foreach (var word in aiWords)
+        {
+            if (string.IsNullOrWhiteSpace(word) || !used.Add(word)) continue;
+            merged.Add(new CandidateItem
+            {
+                Text = word,
+                PinyinDisplay = "",
+                SourceTag = "AI联想",
+                Score = score,
+                ConsumedLength = 0
+            });
+            score -= 10.0;
+            if (merged.Count >= PageSize * 2) break;
+        }
+
+        if (merged.Count == 0) return false;
+
+        _allCandidates = merged;
+        _isAssociationMode = true;
+        _preeditDisplay = $"AI 联想：{expectedLastCommitted} →";
+        _pageIndex = 0;
+        _highlightIndex = 0;
+        return true;
+    }
+
     public void SetGhostText(string? ghostText)
     {
         _ghostText = string.IsNullOrWhiteSpace(ghostText) ? null : ghostText.Trim();

@@ -36,6 +36,7 @@ public sealed class AiPredictionService : IDisposable
 
     private CancellationTokenSource? _rerankCts;
     private CancellationTokenSource? _ghostCts;
+    private CancellationTokenSource? _assocCts;
     private DateTime _lastActivityUtc = DateTime.MinValue;
     private bool _isLoading;
     private long _lastLatencyMs;
@@ -44,8 +45,9 @@ public sealed class AiPredictionService : IDisposable
     private bool _disposed;
 
     public bool Enabled { get; set; }
-    public bool ContextRerankEnabled { get; set; } = true;
-    public bool GhostCompletionEnabled { get; set; } = true;
+    public bool SmartAssociationEnabled { get; set; } = true;
+    public bool ContextRerankEnabled { get; set; } = false;
+    public bool GhostCompletionEnabled { get; set; } = false;
     public int IdleUnloadMinutes { get; set; } = 5;
     public int TriggerDelayMs { get; set; } = 280;
     public int Threads { get; set; }
@@ -87,6 +89,7 @@ public sealed class AiPredictionService : IDisposable
         {
             CancelAndDispose(ref _rerankCts);
             CancelAndDispose(ref _ghostCts);
+            CancelAndDispose(ref _assocCts);
         }
     }
 
@@ -202,6 +205,53 @@ public sealed class AiPredictionService : IDisposable
                     Interlocked.Increment(ref _rerankCount);
                     onReranked(rawInput, reranked);
                 }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    /// <summary>
+    /// Runs a fast single-step forward pass (~30-50 ms) to propose Top-K context-aware next words
+    /// for the association bar without hallucinating full sentences.
+    /// </summary>
+    public void RequestSmartAssociation(int topK, Action<string, IReadOnlyList<string>> onWordsReady)
+    {
+        if (_disposed || !Enabled || !SmartAssociationEnabled) return;
+        if (!_backend.IsRuntimeAvailable || string.IsNullOrWhiteSpace(ModelPath) || !File.Exists(ModelPath)) return;
+
+        string ctxSnapshot = _context.GetSnapshot(60);
+        if (ctxSnapshot.Length < 2) return;
+
+        char lastCh = ctxSnapshot[^1];
+        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；') return;
+
+        CancellationToken ct;
+        lock (_stateSync)
+        {
+            CancelAndDispose(ref _assocCts);
+            _assocCts = new CancellationTokenSource();
+            ct = _assocCts.Token;
+        }
+
+        string modelPath = ModelPath!;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!EnsureModelLoaded(modelPath)) return;
+                if (ct.IsCancellationRequested) return;
+
+                var sw = Stopwatch.StartNew();
+                var words = _backend.PredictNextWords(ctxSnapshot, topK, ct);
+                sw.Stop();
+
+                if (ct.IsCancellationRequested || words is null || words.Count == 0) return;
+
+                TouchActivity();
+                _lastLatencyMs = sw.ElapsedMilliseconds;
+                onWordsReady(ctxSnapshot, words);
             }
             catch (OperationCanceledException) { }
             catch { }

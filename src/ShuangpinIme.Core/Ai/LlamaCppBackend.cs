@@ -312,6 +312,145 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
         }
     }
 
+    public IReadOnlyList<string>? PredictNextWords(string context, int topK, CancellationToken ct)
+    {
+        if (topK <= 0 || string.IsNullOrWhiteSpace(context)) return null;
+        string trimmed = context.TrimEnd();
+        if (trimmed.Length < 2) return null;
+
+        char lastCh = trimmed[^1];
+        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；')
+            return null;
+
+        lock (_sync)
+        {
+            if (_ctx == 0 || _vocab == 0) return null;
+            if (ct.IsCancellationRequested) return null;
+
+            nint mem = _native.GetMemory(_ctx);
+            _native.MemoryClear(mem, 1);
+
+            int[] ctxTokens = TokenizeLocked(trimmed, addSpecial: true);
+            if (ctxTokens.Length == 0) return null;
+
+            int maxCtxTokens = Math.Max(32, _ctxSize - 16);
+            if (ctxTokens.Length > maxCtxTokens)
+                ctxTokens = ctxTokens[^maxCtxTokens..];
+
+            if (!DecodeSequenceLocked(ctxTokens, startPos: 0, allLogits: false))
+                return null;
+
+            if (ct.IsCancellationRequested) return null;
+
+            float* logitsPtr = _native.GetLogitsIth(_ctx, ctxTokens.Length - 1);
+            if (logitsPtr == null) return null;
+
+            var logits = new ReadOnlySpan<float>(logitsPtr, _vocabSize);
+
+            // Pick top-64 candidate token IDs in a single linear pass (< 0.3 ms)
+            const int poolSize = 64;
+            Span<int> topIds = stackalloc int[poolSize];
+            Span<float> topVals = stackalloc float[poolSize];
+            topVals.Fill(float.NegativeInfinity);
+            int filled = 0;
+            float minInTop = float.NegativeInfinity;
+            int minSlot = 0;
+
+            for (int id = 0; id < logits.Length; id++)
+            {
+                float v = logits[id];
+                if (filled < poolSize)
+                {
+                    topIds[filled] = id;
+                    topVals[filled] = v;
+                    filled++;
+                    if (filled == poolSize)
+                    {
+                        minInTop = topVals[0];
+                        minSlot = 0;
+                        for (int k = 1; k < poolSize; k++)
+                        {
+                            if (topVals[k] < minInTop) { minInTop = topVals[k]; minSlot = k; }
+                        }
+                    }
+                }
+                else if (v > minInTop)
+                {
+                    topIds[minSlot] = id;
+                    topVals[minSlot] = v;
+                    minInTop = topVals[0];
+                    minSlot = 0;
+                    for (int k = 1; k < poolSize; k++)
+                    {
+                        if (topVals[k] < minInTop) { minInTop = topVals[k]; minSlot = k; }
+                    }
+                }
+            }
+
+            // Sort pool descending by logit
+            var ranked = new List<(int Id, float Val)>(filled);
+            for (int i = 0; i < filled; i++) ranked.Add((topIds[i], topVals[i]));
+            ranked.Sort((a, b) => b.Val.CompareTo(a.Val));
+
+            var multiChar = new List<string>(topK);
+            var singleChar = new List<string>(topK);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            Span<byte> pieceBuf = stackalloc byte[64];
+
+            foreach (var (tokId, _) in ranked)
+            {
+                if (_native.VocabIsEog(_vocab, tokId) != 0) continue;
+
+                int nBytes;
+                fixed (byte* pBuf = pieceBuf)
+                    nBytes = _native.TokenToPiece(_vocab, tokId, pBuf, pieceBuf.Length, 0, 0);
+
+                if (nBytes <= 0 || nBytes > pieceBuf.Length) continue;
+
+                string piece = Encoding.UTF8.GetString(pieceBuf[..nBytes]).Trim();
+                if (!IsCleanChineseAssociationWord(piece)) continue;
+                if (trimmed.EndsWith(piece, StringComparison.Ordinal)) continue;
+                if (!seen.Add(piece)) continue;
+
+                if (piece.Length >= 2)
+                {
+                    multiChar.Add(piece);
+                    if (multiChar.Count >= topK) break;
+                }
+                else if (singleChar.Count < topK && !IsWeakSingleChar(piece[0]))
+                {
+                    singleChar.Add(piece);
+                }
+            }
+
+            // Prefer 2-5 char complete words first, backfill with strong single chars if needed
+            var results = new List<string>(topK);
+            results.AddRange(multiChar);
+            foreach (var ch in singleChar)
+            {
+                if (results.Count >= topK) break;
+                results.Add(ch);
+            }
+
+            return results;
+        }
+    }
+
+    private static bool IsWeakSingleChar(char ch) =>
+        ch is '的' or '了' or '是' or '在' or '和' or '与' or '或' or '而' or '之' or '着' or '过' or '呢' or '吧' or '啊' or '呀' or '哦';
+
+    internal static bool IsCleanChineseAssociationWord(string s)
+    {
+        if (s.Length == 0 || s.Length > 5) return false;
+        foreach (char ch in s)
+        {
+            // Only pure CJK unified ideographs (no half-UTF8 replacement chars, no punctuation, no ASCII noise)
+            if (ch < 0x4E00 || ch > 0x9FFF)
+                return false;
+        }
+        return true;
+    }
+
     private int[] TokenizeLocked(string text, bool addSpecial)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(text);

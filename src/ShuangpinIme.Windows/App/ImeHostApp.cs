@@ -1738,9 +1738,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
             _stats.SaveIfDirty(_statsPath);
             _aiService.RecordCommittedText(text);
             if (!_engine.HasActiveComposition)
+            {
+                TriggerAiAssociationAfterCommit(text);
                 TriggerAiGhostAfterCommit();
+            }
             else
+            {
                 TriggerAiForComposition();
+            }
         }
         return true;
     }
@@ -1788,6 +1793,29 @@ internal sealed unsafe class ImeHostApp : IDisposable
         }
     }
 
+    private void TriggerAiAssociationAfterCommit(string lastCommitted)
+    {
+        if (!_config.AiEnabled || !_config.AiSmartAssociationEnabled) return;
+        string expectedCtx = _aiService.CurrentContext;
+        if (expectedCtx.Length < 2) return;
+        char lastCh = expectedCtx[^1];
+        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；') return;
+
+        _aiService.RequestSmartAssociation(Math.Clamp(_config.PageSize, 5, 9), (ctxSnap, words) =>
+        {
+            PostToUi(() =>
+            {
+                if (!_engine.HasActiveComposition &&
+                    string.Equals(_aiService.CurrentContext, expectedCtx, StringComparison.Ordinal) &&
+                    _engine.TryApplyAiAssociations(lastCommitted, words))
+                {
+                    RefreshCandidateWindow();
+                    _settingsWindow.RedrawIfVisible();
+                }
+            });
+        });
+    }
+
     private void TriggerAiGhostAfterCommit()
     {
         if (!_config.AiEnabled || !_config.AiGhostCompletionEnabled) return;
@@ -1816,6 +1844,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     {
         var assets = AiModelManager.GetStatus(_aiDir, _config.AiModelFileName);
         _aiService.Enabled = _config.AiEnabled;
+        _aiService.SmartAssociationEnabled = _config.AiSmartAssociationEnabled;
         _aiService.ContextRerankEnabled = _config.AiContextRerankEnabled;
         _aiService.GhostCompletionEnabled = _config.AiGhostCompletionEnabled;
         _aiService.IdleUnloadMinutes = _config.AiIdleUnloadMinutes;
@@ -2277,6 +2306,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
         if (!_config.AiEnabled) _engine.DismissGhostText();
         SaveConfig();
         RefreshCandidateWindow();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ToggleAiSmartAssocFromSettings()
+    {
+        _config.AiSmartAssociationEnabled = !_config.AiSmartAssociationEnabled;
+        SyncAiConfig();
+        SaveConfig();
         _settingsWindow.RedrawIfVisible();
     }
 

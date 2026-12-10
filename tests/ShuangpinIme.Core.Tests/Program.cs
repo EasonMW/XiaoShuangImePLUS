@@ -476,6 +476,18 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
         };
         var noShuffle = AiPredictionService.FuseScores(alreadyGood, [-12.34, -28.76]);
         Assert(noShuffle.Count == 0, "原首候选已契合语境时 AI 不得乱重排劫持候选");
+
+        // AI Smart Association test (single-step Top-K next words)
+        var assocDone = new ManualResetEventSlim(false);
+        IReadOnlyList<string>? assocWords = null;
+        aiSvc.SmartAssociationEnabled = true;
+        aiSvc.RequestSmartAssociation(5, (_, words) => { assocWords = words; assocDone.Set(); });
+        Assert(assocDone.Wait(3000) && assocWords is { Count: >= 2 } && assocWords[0] == "代码",
+            "本地 AI 单步语境智能联想返回高相关下一词");
+        Assert(aiEng.TryApplyAiAssociations("非常流畅", assocWords!) &&
+            aiEng.GetViewState().IsAssociationMode &&
+            aiEng.GetViewState().Candidates.Any(c => c.Text == "代码" && c.SourceTag == "AI联想"),
+            "AI 语境联想无缝融合进联想候选栏");
     }
     finally
     {
@@ -543,6 +555,9 @@ sealed class MockLlmBackend : ILocalLlmBackend
 
     public string? PredictContinuation(string context, int maxTokens, CancellationToken ct) =>
         "习模型的训练脚本";
+
+    public IReadOnlyList<string>? PredictNextWords(string context, int topK, CancellationToken ct) =>
+        ["代码", "模型", "算法"];
 
     public void Dispose() => Unload();
 }

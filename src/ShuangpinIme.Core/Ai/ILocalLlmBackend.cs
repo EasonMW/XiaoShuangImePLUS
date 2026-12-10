@@ -20,4 +20,10 @@ public interface ILocalLlmBackend : IDisposable
     /// Generates a short natural continuation (5-15 chars) following the given context.
     /// </summary>
     string? PredictContinuation(string context, int maxTokens, CancellationToken ct);
+
+    /// <summary>
+    /// Runs a single forward pass and extracts the Top-K highest-probability Chinese word tokens
+    /// directly from next-token logits for fast, zero-hallucination smart association.
+    /// </summary>
+    IReadOnlyList<string>? PredictNextWords(string context, int topK, CancellationToken ct);
 }

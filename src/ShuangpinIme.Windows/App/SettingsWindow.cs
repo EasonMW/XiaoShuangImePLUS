@@ -50,6 +50,7 @@ internal enum SettingsAction
     CheckAppUpdate,
     ResetTypingStats,
     ToggleAiEnabled,
+    ToggleAiSmartAssoc,
     ToggleAiRerank,
     ToggleAiGhost,
     SetAiIdleUnload,
@@ -956,11 +957,17 @@ internal sealed unsafe class SettingsWindow : IDisposable
         y += cardH + 12f * s;
 
         // Feature switches
-        y = DrawToggleRow(g, x, y, w, s, th, "启用本地 AI 预测引擎", "内置 3-gram 语法与个人自学习 1ms 出字，AI 仅作可选增强", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "启用本地 AI 预测引擎", "传统引擎保持 1ms 出字，本地小模型按需提供语境智能联想", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
         float subX = x + 12f * s;
         float subW = w - 12f * s;
-        y = DrawToggleRow(g, subX, y, subW, s, th, "Tab 幽灵字整句续写 (Ghost Text)", "打字停顿预测后续完整短语（回车或句末自动结束不打扰）", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fBold, fSub, enabled: cfg.AiEnabled);
-        y = DrawToggleRow(g, subX, y, subW, s, th, "语境语义重排 (实验性，默认关)", "仅在极高把握时异步纠正同音错词，关闭可保持零跳变", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fBold, fSub, enabled: cfg.AiEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, th, "AI 语境智能联想（推荐 · 约 30-50ms）", "上屏后结合前 60 字语境预测 Top-5 下一词，按 1-5 秒选、不打扰", cfg.AiSmartAssociationEnabled, SettingsAction.ToggleAiSmartAssoc, fBold, fSub, enabled: cfg.AiEnabled);
+
+        // Two compact optional toggles side-by-side: Tab Ghost + Context Rerank
+        float optW = (subW - 10f * s) / 2f;
+        float optH = 38f * s;
+        DrawMiniSwitchChip(g, subX, y, optW, optH, s, th, "Tab 整句续写 (可选)", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fNorm, cfg.AiEnabled);
+        DrawMiniSwitchChip(g, subX + optW + 10f * s, y, optW, optH, s, th, "语境重排 (实验性)", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fNorm, cfg.AiEnabled);
+        y += optH + 10f * s;
 
         y += 4f * s;
         DrawText(g, "空闲自动卸载", fBold, th.TextSecondary, new RectF(x, y, 92f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
@@ -1278,6 +1285,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
             case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
             case SettingsAction.ToggleAiEnabled: _host.ToggleAiEnabledFromSettings(); break;
+            case SettingsAction.ToggleAiSmartAssoc: _host.ToggleAiSmartAssocFromSettings(); break;
             case SettingsAction.ToggleAiRerank: _host.ToggleAiRerankFromSettings(); break;
             case SettingsAction.ToggleAiGhost: _host.ToggleAiGhostFromSettings(); break;
             case SettingsAction.SetAiIdleUnload: _host.SetAiIdleUnloadMinutesFromSettings(hit.IntVal); break;

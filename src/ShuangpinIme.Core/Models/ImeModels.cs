@@ -240,11 +240,14 @@ public sealed class AppConfig
     [JsonPropertyName("aiEnabled")]
     public bool AiEnabled { get; set; } = false;
 
+    [JsonPropertyName("aiSmartAssociationEnabled")]
+    public bool AiSmartAssociationEnabled { get; set; } = true;
+
     [JsonPropertyName("aiContextRerankEnabled")]
     public bool AiContextRerankEnabled { get; set; } = false;
 
     [JsonPropertyName("aiGhostCompletionEnabled")]
-    public bool AiGhostCompletionEnabled { get; set; } = true;
+    public bool AiGhostCompletionEnabled { get; set; } = false;
 
     [JsonPropertyName("aiIdleUnloadMinutes")]
     public int AiIdleUnloadMinutes { get; set; } = 5;
