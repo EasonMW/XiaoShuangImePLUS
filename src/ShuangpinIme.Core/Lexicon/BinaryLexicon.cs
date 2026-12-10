@@ -234,8 +234,10 @@ internal sealed unsafe class BinaryLexicon : IDisposable
     public void LookupWubiExact(string code, List<WordEntry> dest, int maxTake = 35) =>
         LookupExactSection(_header.WubiKeysOffset, _header.WubiKeyCount, code, dest, null, maxTake);
 
-    public void LookupPinyinPrefix(string prefix, List<(string Key, WordEntry Entry)> dest, Dictionary<string, string> charShapes, int limit = 16) =>
-        LookupPrefixSection(_header.PinyinKeysOffset, _header.PinyinKeyCount, prefix, dest, charShapes, limit);
+    public void LookupPinyinPrefix(string prefix, List<(string Key, WordEntry Entry)> dest,
+        Dictionary<string, string> charShapes, int limit = 16, bool matchSameSyllableCount = false) =>
+        LookupPrefixSection(_header.PinyinKeysOffset, _header.PinyinKeyCount, prefix, dest, charShapes, limit,
+            matchSameSyllableCount: matchSameSyllableCount);
 
     public void LookupWubiPrefix(string codePrefix, List<(string Code, WordEntry Entry)> dest, int limit = 25)
     {
@@ -316,7 +318,7 @@ internal sealed unsafe class BinaryLexicon : IDisposable
     private void LookupPrefixSection(
         long keysOffset, int keyCount, string prefix,
         List<(string Key, WordEntry Entry)> dest,
-        Dictionary<string, string>? charShapes, int limit, bool skipExact = false)
+        Dictionary<string, string>? charShapes, int limit, bool skipExact = false, bool matchSameSyllableCount = false)
     {
         if (!IsOpen || keyCount == 0 || string.IsNullOrEmpty(prefix)) return;
 
@@ -344,6 +346,7 @@ internal sealed unsafe class BinaryLexicon : IDisposable
             var curSpan = new ReadOnlySpan<byte>(pool + rec.StrOffset, rec.StrLen);
             if (!curSpan.StartsWith(prefixBytes)) break;
             if (skipExact && curSpan.Length == prefixBytes.Length) continue;
+            if (matchSameSyllableCount && curSpan[prefixBytes.Length..].Contains((byte)' ')) continue;
 
             string keyStr = Encoding.UTF8.GetString(curSpan);
             uint cnt = Math.Min(rec.EntryCount, 2u);

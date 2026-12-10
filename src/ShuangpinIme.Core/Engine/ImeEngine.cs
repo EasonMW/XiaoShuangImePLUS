@@ -728,7 +728,9 @@ public sealed class ImeEngine
         {
             // Prefix phrase completion (works for BOTH Full Pinyin AND odd-key Shuangpin! e.g. "shenm" -> 什么, "vsg" -> 中国)
             string phrasePrefix = $"{fullKey} {seg.TrailingPartial}";
+            // Longer phrases can fill the lookup limit before later syllables are reached.
             foreach (var (pyKey, e) in Lexicon.LookupPrefix(phrasePrefix, 180)
+                .Union(Lexicon.LookupPrefix(phrasePrefix, 180, matchSameSyllableCount: true))
                 .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
                 .Take(20))
             {
@@ -772,10 +774,22 @@ public sealed class ImeEngine
         }
 
         // Case 5: Prefix words & single-char homophones for partial selection / pagination
+        bool hasSeparators = !seg.IsShuangpin && _rawInput.Contains('\'');
         for (int take = Math.Min(seg.Syllables.Length - (hasTrailing ? 0 : 1), 4); take >= 1; take--)
         {
             string subKey = string.Join(' ', seg.Syllables.Take(take));
             int consumed = seg.IsShuangpin ? take * 2 : seg.Syllables.Take(take).Sum(x => x.Length);
+            if (hasSeparators)
+            {
+                int rawOffset = 0;
+                int remainingLetters = consumed;
+                while (rawOffset < rawLen && remainingLetters > 0)
+                {
+                    if (_rawInput[rawOffset++] != '\'') remainingLetters--;
+                }
+                while (rawOffset < rawLen && _rawInput[rawOffset] == '\'') rawOffset++;
+                consumed = rawOffset;
+            }
             var subMatches = Lexicon.LookupExact(subKey)
                 .OrderByDescending(e => Lexicon.GetEffectiveScore(e, subKey))
                 .Take(take == 1 ? 30 : 10);
@@ -873,7 +887,7 @@ public sealed class ImeEngine
                     {
                         // Exact prefix match for complete syllables + trailing partial (e.g. "zhi lei d" -> 之类的)
                         string pref = string.Join(' ', syllables, i, span);
-                        topMatches = Lexicon.LookupPrefix(pref, 80)
+                        topMatches = Lexicon.LookupPrefix(pref, 80, matchSameSyllableCount: true)
                             .Where(x => x.Entry.Text.Length == span)
                             .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
                             .Take(2)

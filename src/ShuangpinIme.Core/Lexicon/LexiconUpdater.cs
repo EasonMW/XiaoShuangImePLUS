@@ -9,6 +9,9 @@ public sealed record DictUpdateResult(bool Success, int UpdatedFiles, string Mes
 /// </summary>
 public static class LexiconUpdater
 {
+    private const string RimeGrammarUrl = "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram";
+    private const long MaxGrammarBytes = 512L * 1024 * 1024;
+
     private static readonly (string FileName, string[] Urls)[] Sources =
     [
         (
@@ -101,5 +104,54 @@ public static class LexiconUpdater
         if (errors.Count > 0)
             summary += $"\n{string.Join("\n", errors)}";
         return new DictUpdateResult(errors.Count == 0, updated, summary);
+    }
+
+    public static async Task<DictUpdateResult> DownloadRimeGrammarAsync(string dictsDirectory, NgramLanguageModel model,
+        CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(dictsDirectory);
+        string path = Path.Combine(dictsDirectory, RimeGrammarModel.FileName);
+        string stagedPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(8));
+        using var http = new HttpClient();
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangImePLUS");
+        try
+        {
+            using var response = await http.GetAsync(RimeGrammarUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            long? expectedLength = response.Content.Headers.ContentLength;
+            if (expectedLength > MaxGrammarBytes)
+                return new DictUpdateResult(false, 0, "语法模型超过 512 MB 下载上限。");
+
+            long length = 0;
+            await using (var from = await response.Content.ReadAsStreamAsync(timeout.Token))
+            await using (var to = File.Create(stagedPath))
+            {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = await from.ReadAsync(buffer, timeout.Token)) > 0)
+                {
+                    length += read;
+                    if (length > MaxGrammarBytes)
+                        return new DictUpdateResult(false, 0, "语法模型超过 512 MB 下载上限。");
+                    await to.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            if ((expectedLength.HasValue && length != expectedLength.Value) || !model.InstallRimeGrammar(stagedPath, path))
+                return new DictUpdateResult(false, 0, "下载的万象语法模型不完整或格式不受支持。");
+
+            return new DictUpdateResult(true, 1, "已启用万象离线语法模型。整句解码将在本地使用语法搭配数据。");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new DictUpdateResult(false, 0, "下载万象语法模型超时，请重试。");
+        }
+        finally
+        {
+            try { File.Delete(stagedPath); } catch { }
+        }
     }
 }

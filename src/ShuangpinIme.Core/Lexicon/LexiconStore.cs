@@ -245,16 +245,18 @@ public sealed class LexiconStore : IDisposable
         return result;
     }
 
-    public IEnumerable<(string PinyinKey, WordEntry Entry)> LookupPrefix(string pinyinPrefix, int limit = 20)
+    public IEnumerable<(string PinyinKey, WordEntry Entry)> LookupPrefix(string pinyinPrefix, int limit = 20,
+        bool matchSameSyllableCount = false)
     {
         var list = new List<(string Key, WordEntry Entry)>(limit);
         lock (_mappingLock)
-            _mmapLexicon?.LookupPinyinPrefix(pinyinPrefix, list, _charShapes, limit);
+            _mmapLexicon?.LookupPinyinPrefix(pinyinPrefix, list, _charShapes, limit, matchSameSyllableCount);
         if (list.Count < limit)
         {
             foreach (var kv in _byPinyin)
             {
-                if (kv.Key.StartsWith(pinyinPrefix, StringComparison.Ordinal))
+                if (kv.Key.StartsWith(pinyinPrefix, StringComparison.Ordinal) &&
+                    (!matchSameSyllableCount || !kv.Key.AsSpan(pinyinPrefix.Length).Contains(' ')))
                 {
                     foreach (var e in kv.Value)
                     {
@@ -523,6 +525,8 @@ public sealed class LexiconStore : IDisposable
         string ngramBin = Path.Combine(dictsDirectory, "ngram.bin");
         if (File.Exists(ngramBin))
             NgramModel.LoadExternalBinary(ngramBin);
+        if (!NgramModel.HasRimeGrammar)
+            NgramModel.LoadRimeGrammar(Path.Combine(dictsDirectory, RimeGrammarModel.FileName));
 
         var sourceFiles = Directory.EnumerateFiles(dictsDirectory)
             .Where(f =>

@@ -47,6 +47,12 @@ TypeAndCheck(engine, "ulpb", "双拼", "小鹤双拼：ulpb -> 双拼");
 TypeAndCheck(engine, "shuangpin", "双拼", "双全混输(全拼)：shuangpin -> 双拼");
 TypeAndCheck(engine, "womfjbtmtmqibuco", "我们今天天气不错", "小鹤双拼整句：womfjbtmtmqibuco -> 我们今天天气不错");
 TypeAndCheck(engine, "womenjintiantianqibucuo", "我们今天天气不错", "双全混输(全拼整句)：womenjintiantianqibucuo -> 我们今天天气不错");
+var separatedEngine = new ImeEngine(lexicon, xiaohe) { InputMode = InputMode.QuanpinOnly, PageSize = 100 };
+TypeAndCheck(separatedEngine, "wo'men'jin'tian'tian'qi'bu'cuo", "我们今天天气不错", "全拼隔音符保留明确音节边界");
+TypeAndCheck(separatedEngine, "wo'men", "我们", "含隔音符的全拼词组可选");
+int prefixChoice = separatedEngine.GetViewState().Candidates.FindIndex(c => c.Text == "我");
+Assert(separatedEngine.SelectCandidate(prefixChoice) == "我" && separatedEngine.RawInput == "men",
+    "全拼部分上屏正确消耗紧随词尾的隔音符", $"candidateIndex={prefixChoice}, remaining='{separatedEngine.RawInput}'");
 
 // 2. Xiaohe YinXing (Shape Assist)
 engine.ActiveScheme = yx;

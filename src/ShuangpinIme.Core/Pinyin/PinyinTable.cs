@@ -246,6 +246,12 @@ public static class PinyinTable
                 dp[i].RemoveRange(8, dp[i].Count - 8);
             }
 
+            if (input[i] == '\'')
+            {
+                if (i > 0) dp[i + 1].AddRange(dp[i]);
+                continue;
+            }
+
             foreach (var (syls, pen) in dp[i])
             {
                 int maxLen = Math.Min(6, n - i);

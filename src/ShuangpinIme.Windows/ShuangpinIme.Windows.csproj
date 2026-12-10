@@ -13,7 +13,7 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <AssemblyName>XiaoShuangIme</AssemblyName>
     <Product>小双输入法 PLUS</Product>
-    <Version>2.3.4</Version>
+    <Version>2.4.0</Version>
     <FileDescription>小双输入法 PLUS - 轻量双拼/全拼/音形与本地 AI 预测输入法</FileDescription>
     <RootNamespace>ShuangpinIme.Windows</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>

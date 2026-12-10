@@ -16,8 +16,10 @@ public sealed class NgramLanguageModel : IDisposable
     private readonly Dictionary<string, Dictionary<string, int>> _userTrigrams = new(StringComparer.Ordinal);
 
     private BinaryNgramModel? _externalMmap;
+    private RimeGrammarModel? _rimeGrammar;
 
     public int BuiltinCount => _builtinBigrams.Count + _builtinTrigrams.Count;
+    public bool HasRimeGrammar { get { lock (_sync) return _rimeGrammar is not null; } }
     public int ExternalBigramCount { get { lock (_sync) return _externalMmap?.BigramCount ?? 0; } }
     public int ExternalTrigramCount { get { lock (_sync) return _externalMmap?.TrigramCount ?? 0; } }
     public int ExternalTotalCount => ExternalBigramCount + ExternalTrigramCount;
@@ -52,6 +54,41 @@ public sealed class NgramLanguageModel : IDisposable
             _externalMmap = opened;
         }
         return opened is not null;
+    }
+
+    public bool LoadRimeGrammar(string path)
+    {
+        var opened = RimeGrammarModel.TryOpen(path);
+        if (opened is null) return false;
+        lock (_sync)
+        {
+            _rimeGrammar?.Dispose();
+            _rimeGrammar = opened;
+        }
+        return true;
+    }
+
+    internal bool InstallRimeGrammar(string stagedPath, string path)
+    {
+        using (var validation = RimeGrammarModel.TryOpen(stagedPath))
+        {
+            if (validation is null) return false;
+        }
+
+        lock (_sync)
+        {
+            _rimeGrammar?.Dispose();
+            _rimeGrammar = null;
+            try
+            {
+                File.Move(stagedPath, path, overwrite: true);
+            }
+            finally
+            {
+                _rimeGrammar = RimeGrammarModel.TryOpen(path);
+            }
+            return _rimeGrammar is not null;
+        }
     }
 
     /// <summary>
@@ -196,6 +233,9 @@ public sealed class NgramLanguageModel : IDisposable
                 else if (_externalMmap.TryGetBigramScore(prev1, curr, out float extBi))
                     best = Math.Max(best, extBi);
             }
+
+            if (_rimeGrammar is not null)
+                best = Math.Max(best, _rimeGrammar.GetTransitionBonus(prev2, prev1, curr));
         }
 
         // 3. Built-in core Chinese 3-gram / 2-gram grammar priors
@@ -256,6 +296,8 @@ public sealed class NgramLanguageModel : IDisposable
         {
             _externalMmap?.Dispose();
             _externalMmap = null;
+            _rimeGrammar?.Dispose();
+            _rimeGrammar = null;
         }
     }
 }

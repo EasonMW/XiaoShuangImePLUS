@@ -1,6 +1,6 @@
 ; 小双输入法 Windows 安装包脚本 (Inno Setup 7)
 #define MyAppName "小双输入法 PLUS"
-#define MyAppVersion "2.3.4"
+#define MyAppVersion "2.4.0"
 #define MyAppPublisher "小双输入法"
 #define MyAppExeName "XiaoShuangIme.exe"
 
@@ -36,6 +36,7 @@ Name: "autostart"; Description: "开机自动启动{#MyAppName}(&A)"; GroupDescr
 Source: "..\src\ShuangpinIme.Windows\bin\Release\net10.0-windows\win-x64\publish\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dicts\8105.dict.yaml"; DestDir: "{app}\dicts"; Flags: ignoreversion
 Source: "..\dicts\base.dict.yaml"; DestDir: "{app}\dicts"; Flags: ignoreversion
+Source: "..\dicts\ext.dict.yaml"; DestDir: "{app}\dicts"; Flags: ignoreversion
 Source: "..\dicts\wubi86.dict.yaml"; DestDir: "{app}\dicts"; Flags: ignoreversion
 Source: "..\schemes\sogou_example.json"; DestDir: "{app}\schemes"; Flags: ignoreversion
 

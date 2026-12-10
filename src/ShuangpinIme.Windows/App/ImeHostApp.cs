@@ -121,6 +121,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public int WubiWordCount => _lexicon.WubiEntries;
     public int UserLearnedCount => _lexicon.UserLearnedCount;
     public int NgramTotalCount => _lexicon.NgramTotalCount;
+    public bool HasRimeGrammar => _lexicon.NgramModel.HasRimeGrammar;
     public bool IsUpdatingDict => _isUpdatingDict;
     public bool IsCheckingUpdate => _isCheckingUpdate;
     public bool IsDownloadingAi => _isDownloadingAi;
@@ -1550,6 +1551,16 @@ internal sealed unsafe class ImeHostApp : IDisposable
             return 1;
         }
 
+        if (kb.vkCode == VK_OEM_7 && !shiftDown && _engine.HasActiveComposition &&
+            _engine.InputMode is InputMode.HybridShuangpinAndQuanpin or InputMode.QuanpinOnly or InputMode.WubiAndPinyin)
+        {
+            _stats.RecordKeystroke();
+            _engine.ProcessChar('\'');
+            TriggerAiForComposition();
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            return 1;
+        }
+
         // Tab accepts active AI ghost text completion
         if (kb.vkCode == VK_TAB && !shiftDown && _engine.HasGhostText)
         {
@@ -2081,6 +2092,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void TriggerDictUpdateFromSettings() => TriggerDictUpdate(silent: false);
     public void ShowImportDictFromSettings() => ShowImportDictDialog();
     public void ShowImportNgramFromSettings() => ShowImportNgramDialog();
+
+    public void DownloadRimeGrammarFromSettings() => RunDictionaryWork(
+        ct => LexiconUpdater.DownloadRimeGrammarAsync(_dictsDir, _lexicon.NgramModel, ct).GetAwaiter().GetResult(),
+        onlineUpdate: false, silent: false);
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
     public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
     public TypingScoreSummary GetTypingScore() => _stats.GetSummary();

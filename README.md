@@ -50,3 +50,6 @@ dotnet publish src/ShuangpinIme.NativeLib -c Release -r win-x64
 ## 开源词库致谢
 - 拼音词库：[iDvel/rime-ice（雾凇拼音）](https://github.com/iDvel/rime-ice)
 - 五笔词库：[rime/rime-wubi](https://github.com/rime/rime-wubi)
+
+<!-- [GPT] 记录离线语法模型的安装方式与来源。 -->
+可在「设置 → 词库」按需下载由 amzxyz 等贡献者维护的[万象简体离线语法模型](https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS)（约 384 MB）。输入时使用本地内存映射查询。模型格式参考 [librime-octagram](https://github.com/lotem/librime-octagram)。

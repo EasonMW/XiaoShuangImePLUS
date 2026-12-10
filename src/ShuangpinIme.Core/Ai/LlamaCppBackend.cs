@@ -395,20 +395,20 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
             double sumExp = 0.0;
             for (int i = 0; i < logits.Length; i++)
                 sumExp += Math.Exp(logits[i] - maxLogit);
+            if (!double.IsFinite(sumExp) || sumExp <= 0.0) return null;
 
             var multiChar = new List<string>(topK);
             var singleChar = new List<string>(topK);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             Span<byte> pieceBuf = stackalloc byte[64];
             string tail = trimmed.Length > 6 ? trimmed[^6..] : trimmed;
-            const double minProbability = 0.008;
-            const double fallbackProbability = 0.004;
+            double minLogit = maxLogit + Math.Log(sumExp * 0.008);
+            double fallbackLogit = maxLogit + Math.Log(sumExp * 0.004);
 
             foreach (var (tokId, logitVal) in ranked)
             {
-                double prob = Math.Exp(logitVal - maxLogit) / sumExp;
-                bool isFallback = prob < minProbability;
-                if (prob < fallbackProbability || (isFallback && (multiChar.Count > 0 || singleChar.Count > 0))) break;
+                bool isFallback = logitVal < minLogit;
+                if (logitVal < fallbackLogit || (isFallback && (multiChar.Count > 0 || singleChar.Count > 0))) break;
 
                 if (_native.VocabIsEog(_vocab, tokId) != 0) continue;
 

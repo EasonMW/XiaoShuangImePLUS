@@ -15,11 +15,13 @@ dicts/*.yaml
 dicts/*.scel
 dicts/lexicon.bin
 dicts/ngram.bin
+dicts/wanxiang-lts-zh-hans.gram
 
 # Installer binaries & local AI models/runtimes
 installer/output/
 /ai/
 *.gguf
+/.agent-sync/
 
 # Legacy standalone overlay prototype at root
 /Program.cs

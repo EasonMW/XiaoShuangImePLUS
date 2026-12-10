@@ -41,6 +41,7 @@ internal enum SettingsAction
     UpdateDictNow,
     ImportDict,
     ImportNgram,
+    DownloadRimeGrammar,
     ImportRule,
     ExportRule,
     ToggleAutoStart,
@@ -858,7 +859,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawActionButton(g, x, y, bw, bh, s, th, _host.IsUpdatingDict ? "正在更新中..." : "立即在线更新雾凇词库", true, SettingsAction.UpdateDictNow, fBold);
         DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导入词库 (.scel / .dict.yaml / .txt)", false, SettingsAction.ImportDict, fNorm);
         y += bh + gap;
-        DrawActionButton(g, x, y, w, bh, s, th, "导入离线 N-gram 语法模型 (.arpa / .txt / .tsv / .bin)", false, SettingsAction.ImportNgram, fBold);
+        DrawActionButton(g, x, y, bw, bh, s, th, "导入 N-gram 模型", false, SettingsAction.ImportNgram, fNorm);
+        string grammarLabel = _host.HasRimeGrammar ? "更新万象语法模型" : "下载万象模型（约 384 MB）";
+        DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, grammarLabel, false, SettingsAction.DownloadRimeGrammar, fNorm);
         y += bh + gap;
         DrawActionButton(g, x, y, bw, bh, s, th, "导入自定义双拼规则 (.json)", false, SettingsAction.ImportRule, fNorm);
         DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导出当前双拼规则模板 (.json)", false, SettingsAction.ExportRule, fNorm);
@@ -1280,6 +1283,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.UpdateDictNow: _host.TriggerDictUpdateFromSettings(); break;
             case SettingsAction.ImportDict: _host.ShowImportDictFromSettings(); break;
             case SettingsAction.ImportNgram: _host.ShowImportNgramFromSettings(); break;
+            case SettingsAction.DownloadRimeGrammar: _host.DownloadRimeGrammarFromSettings(); break;
             case SettingsAction.ImportRule: _host.ShowImportRuleFromSettings(); break;
             case SettingsAction.ExportRule: _host.ShowExportRuleFromSettings(); break;
             case SettingsAction.ToggleAutoStart: SetAutoStartEnabled(!IsAutoStartEnabled()); break;

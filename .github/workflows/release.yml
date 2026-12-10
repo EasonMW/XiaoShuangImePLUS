@@ -21,7 +21,7 @@ jobs:
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.405'
 
       - name: Verify release version
         id: version
@@ -47,6 +47,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dicts | Out-Null
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml" -OutFile "dicts/8105.dict.yaml"
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml" -OutFile "dicts/base.dict.yaml"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml" -OutFile "dicts/ext.dict.yaml"
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/rime/rime-wubi/master/wubi86.dict.yaml" -OutFile "dicts/wubi86.dict.yaml"
 
       - name: Run Core Unit Tests
