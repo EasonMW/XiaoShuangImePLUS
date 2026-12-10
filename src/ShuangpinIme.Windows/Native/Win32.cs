@@ -766,6 +766,51 @@ internal static unsafe partial class Win32
         }
     }
 
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [LibraryImport("user32.dll")]
+    public static partial nint MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO lpmi);
+
+    public static RECT GetWorkAreaForPoint(int x, int y)
+    {
+        nint hMon = MonitorFromPoint(new POINT { X = x, Y = y }, MONITOR_DEFAULTTONEAREST);
+        if (hMon != 0)
+        {
+            var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+            if (GetMonitorInfoW(hMon, ref mi))
+                return mi.rcWork;
+        }
+        return new RECT { Left = 0, Top = 0, Right = GetSystemMetrics(SM_CXSCREEN), Bottom = GetSystemMetrics(SM_CYSCREEN) - 48 };
+    }
+
+    public static RECT GetWorkAreaForWindow(nint hwnd)
+    {
+        nint hMon = hwnd != 0 ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : 0;
+        if (hMon != 0)
+        {
+            var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+            if (GetMonitorInfoW(hMon, ref mi))
+                return mi.rcWork;
+        }
+        return GetWorkAreaForPoint(0, 0);
+    }
+
     public static int GET_X_LPARAM(nint lp) => (short)(lp & 0xFFFF);
     public static int GET_Y_LPARAM(nint lp) => (short)((lp >> 16) & 0xFFFF);
     public static short GET_WHEEL_DELTA_WPARAM(nuint wp) => (short)((wp >> 16) & 0xFFFF);

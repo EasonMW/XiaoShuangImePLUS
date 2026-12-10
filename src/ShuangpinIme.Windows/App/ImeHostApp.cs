@@ -511,9 +511,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
         }
         else
         {
-            int screenW = GetSystemMetrics(SM_CXSCREEN);
-            if (_candX + w > screenW - 8)
-                _candX = Math.Max(8, screenW - w - 8);
+            var work = GetWorkAreaForPoint(_candX, _candY);
+            const int margin = 8;
+            int minX = work.Left + margin;
+            int maxX = Math.Max(minX, work.Right - w - margin);
+            int minY = work.Top + margin;
+            int maxY = Math.Max(minY, work.Bottom - h - margin);
+            _candX = Math.Clamp(_candX, minX, maxX);
+            _candY = Math.Clamp(_candY, minY, maxY);
         }
 
         var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
@@ -523,9 +528,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
     {
-        int screenW = GetSystemMetrics(SM_CXSCREEN);
-        int screenH = GetSystemMetrics(SM_CYSCREEN);
-        int x = -1, y = -1;
+        int x = int.MinValue, y = int.MinValue;
+        int caretTopY = int.MinValue;
+        bool hasCaret = false;
 
         // Try Win32 caret position from foreground GUI thread
         nint fg = GetForegroundWindow();
@@ -535,17 +540,21 @@ internal sealed unsafe class ImeHostApp : IDisposable
             var gti = new GUITHREADINFO { cbSize = (uint)sizeof(GUITHREADINFO) };
             if (GetGUIThreadInfo(tid, ref gti) && gti.hwndCaret != 0)
             {
-                var pt = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Bottom + 6 };
-                if (ClientToScreen(gti.hwndCaret, ref pt) && (pt.X > 0 || pt.Y > 0))
+                var ptBottom = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Bottom + 6 };
+                var ptTop = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Top };
+                if (ClientToScreen(gti.hwndCaret, ref ptBottom) && ClientToScreen(gti.hwndCaret, ref ptTop) &&
+                    (ptBottom.X != 0 || ptBottom.Y != 0))
                 {
-                    x = pt.X;
-                    y = pt.Y;
+                    x = ptBottom.X;
+                    y = ptBottom.Y;
+                    caretTopY = ptTop.Y;
+                    hasCaret = true;
                 }
             }
         }
 
         // Fallback: above Keyboard HUD if visible, otherwise near cursor
-        if (x < 0 || y < 0)
+        if (!hasCaret)
         {
             if (_hudVisible)
             {
@@ -556,17 +565,34 @@ internal sealed unsafe class ImeHostApp : IDisposable
             {
                 x = cur.X + 14;
                 y = cur.Y + 22;
+                caretTopY = cur.Y;
             }
             else
             {
-                x = (screenW - candW) / 2;
-                y = screenH - candH - 120;
+                var defWork = GetWorkAreaForWindow(fg);
+                x = defWork.Left + (defWork.Right - defWork.Left - candW) / 2;
+                y = defWork.Bottom - candH - 24;
             }
         }
 
-        x = Math.Clamp(x, 8, Math.Max(8, screenW - candW - 8));
-        if (y + candH > screenH - 40) y = Math.Max(8, y - candH - 36);
-        y = Math.Clamp(y, 8, Math.Max(8, screenH - candH - 8));
+        // Resolve the monitor work area (automatically excludes taskbar at any edge/DPI & supports multi-monitor!)
+        var work = GetWorkAreaForPoint(x, y);
+        const int margin = 8;
+
+        if (y + candH > work.Bottom - margin)
+        {
+            // Flip cleanly above the caret/cursor instead of overlapping the taskbar
+            y = caretTopY != int.MinValue
+                ? caretTopY - candH - 8
+                : work.Bottom - candH - margin;
+        }
+
+        int minX = work.Left + margin;
+        int maxX = Math.Max(minX, work.Right - candW - margin);
+        int minY = work.Top + margin;
+        int maxY = Math.Max(minY, work.Bottom - candH - margin);
+        x = Math.Clamp(x, minX, maxX);
+        y = Math.Clamp(y, minY, maxY);
         return (x, y);
     }
 
