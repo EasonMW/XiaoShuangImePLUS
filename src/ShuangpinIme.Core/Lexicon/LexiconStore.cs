@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using ShuangpinIme.Core.Models;
+using ShuangpinIme.Core.Pinyin;
 
 namespace ShuangpinIme.Core.Lexicon;
 
@@ -29,6 +30,7 @@ public sealed class LexiconStore : IDisposable
     private readonly Dictionary<string, Dictionary<string, int>> _bigrams = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UserDictEntry> _userEntries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, int>> _userBigrams = new(StringComparer.Ordinal);
+    private Dictionary<char, List<(string Pinyin, float Frequency)>>? _hanReadings;
 
     private readonly object _cacheBuildLock = new();
     private readonly object _mappingLock = new();
@@ -45,7 +47,9 @@ public sealed class LexiconStore : IDisposable
     public int UserLearnedCount => _userEntries.Count;
     public int NgramTotalCount => NgramModel.BuiltinCount + NgramModel.ExternalTotalCount + NgramModel.UserNgramCount;
     public NgramLanguageModel NgramModel { get; } = new();
-    public int UnsavedLearningOps { get; private set; }
+    private int _unsavedLearningOps;
+    public InputHabits Habits { get; } = new();
+    public int UnsavedLearningOps => _unsavedLearningOps + Habits.UnsavedOps;
 
     public LexiconStore()
     {
@@ -353,6 +357,44 @@ public sealed class LexiconStore : IDisposable
         return score;
     }
 
+    internal string[] ResolveHanReadings(string text, string[] hints)
+    {
+        // Most candidates carry exact readings. Build this fallback only for candidates
+        // without them, such as ordinary post-commit associations or initial-only input.
+        Dictionary<char, List<(string Pinyin, float Frequency)>> hanReadings;
+        lock (_mappingLock)
+            hanReadings = _hanReadings ??= BuildHanReadings();
+
+        var result = new string[text.Length];
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (!hanReadings.TryGetValue(text[i], out var readings)) return [];
+            string hint = hints.Length == text.Length ? hints[i] : "";
+            var reading = readings.FirstOrDefault(option => option.Pinyin.StartsWith(hint, StringComparison.Ordinal));
+            result[i] = reading.Pinyin ?? readings[0].Pinyin;
+        }
+        return result;
+    }
+
+    private Dictionary<char, List<(string Pinyin, float Frequency)>> BuildHanReadings()
+    {
+        var readings = new Dictionary<char, List<(string Pinyin, float Frequency)>>();
+        foreach (string pinyin in PinyinTable.ValidSyllables)
+        {
+            foreach (var entry in LookupExact(pinyin))
+            {
+                if (entry.Text.Length != 1) continue;
+                char character = entry.Text[0];
+                if (!readings.TryGetValue(character, out var options))
+                    readings.Add(character, options = []);
+                options.Add((pinyin, entry.BaseFreq));
+            }
+        }
+        foreach (var options in readings.Values)
+            options.Sort((left, right) => right.Frequency.CompareTo(left.Frequency));
+        return readings;
+    }
+
     public double GetBigramBonus(string prevWord, string nextWord) =>
         GetNgramBonus(null, prevWord, nextWord);
 
@@ -395,11 +437,11 @@ public sealed class LexiconStore : IDisposable
             .ToList();
     }
 
-    public void RecordCommit(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null)
+    public void RecordCommit(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null, bool learnWord = true)
     {
         if (string.IsNullOrWhiteSpace(word)) return;
 
-        if (!string.IsNullOrWhiteSpace(pinyinKey))
+        if (learnWord && !string.IsNullOrWhiteSpace(pinyinKey))
         {
             string normPy = NormalizePinyinKey(pinyinKey);
             AddWordToMap(_byPinyin, _byInitials, word, normPy, 35000, null, isUser: true, ref _memEntries);
@@ -411,7 +453,7 @@ public sealed class LexiconStore : IDisposable
             }
             ue.Frequency += Math.Max(1, boostWeight);
             ue.LastUsedUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            UnsavedLearningOps++;
+            _unsavedLearningOps++;
         }
 
         if (!string.IsNullOrWhiteSpace(prevWord) && prevWord != word)
@@ -424,7 +466,7 @@ public sealed class LexiconStore : IDisposable
             }
             inner[word] = inner.TryGetValue(word, out var c) ? c + w : w;
             NgramModel.RecordUserTransition(prev2Word, prevWord, word, w);
-            UnsavedLearningOps++;
+            _unsavedLearningOps++;
         }
     }
 
@@ -432,12 +474,12 @@ public sealed class LexiconStore : IDisposable
     /// Reverts a mistakenly learned commit when the user immediately presses Backspace after committing.
     /// Prevents wrong candidates from gaining frequency weight.
     /// </summary>
-    public void RevertCommitLearning(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null)
+    public void RevertCommitLearning(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null, bool learnWord = true)
     {
         if (string.IsNullOrWhiteSpace(word)) return;
         int w = Math.Max(1, boostWeight);
 
-        if (!string.IsNullOrWhiteSpace(pinyinKey))
+        if (learnWord && !string.IsNullOrWhiteSpace(pinyinKey))
         {
             string normPy = NormalizePinyinKey(pinyinKey);
             string uKey = $"{word}|{normPy}";
@@ -446,7 +488,7 @@ public sealed class LexiconStore : IDisposable
                 ue.Frequency -= w;
                 if (ue.Frequency <= 0)
                     _userEntries.Remove(uKey);
-                UnsavedLearningOps++;
+                _unsavedLearningOps++;
             }
         }
 
@@ -460,7 +502,7 @@ public sealed class LexiconStore : IDisposable
                 if (inner.Count == 0) _userBigrams.Remove(prevWord);
             }
             NgramModel.RevertUserTransition(prev2Word, prevWord, word, w);
-            UnsavedLearningOps++;
+            _unsavedLearningOps++;
         }
     }
 
@@ -485,6 +527,7 @@ public sealed class LexiconStore : IDisposable
                 _userBigrams[kv.Key] = new Dictionary<string, int>(kv.Value, StringComparer.Ordinal);
 
             NgramModel.LoadUserTransitions(_userBigrams, file.Trigrams);
+            Habits.Load(file);
         }
         catch { }
     }
@@ -499,8 +542,12 @@ public sealed class LexiconStore : IDisposable
                 Bigrams = _userBigrams,
                 Trigrams = NgramModel.ExportUserTrigrams()
             };
-            File.WriteAllText(userDictPath, JsonSerializer.Serialize(file, CoreJsonContext.Default.UserDictFile));
-            UnsavedLearningOps = 0;
+            Habits.Export(file);
+            string temporaryPath = userDictPath + ".tmp";
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(file, CoreJsonContext.Default.UserDictFile));
+            File.Move(temporaryPath, userDictPath, overwrite: true);
+            _unsavedLearningOps = 0;
+            Habits.MarkSaved();
         }
         catch { }
     }
@@ -632,6 +679,7 @@ public sealed class LexiconStore : IDisposable
 
         _mmapLexicon?.Dispose();
         _mmapLexicon = opened;
+        _hanReadings = null;
         _mappedPath = binPath;
         LoadedExternalFiles = sourceFileCount;
         return opened.PinyinEntryCount + opened.WubiEntryCount;
@@ -671,6 +719,7 @@ public sealed class LexiconStore : IDisposable
     {
         int before = _memEntries + _memWubiEntries;
         ParseDictionary(filePath, _byPinyin, _byInitials, _wubiByCode, _charShapes, ref _memEntries, ref _memWubiEntries);
+        _hanReadings = null;
 
         int added = (_memEntries + _memWubiEntries) - before;
         if (added > 0) LoadedExternalFiles++;
@@ -681,6 +730,7 @@ public sealed class LexiconStore : IDisposable
     {
         int before = _memEntries;
         ParseRimeYamlToMaps(filePath, _byPinyin, _byInitials, _charShapes, ref _memEntries);
+        _hanReadings = null;
         return _memEntries - before;
     }
 

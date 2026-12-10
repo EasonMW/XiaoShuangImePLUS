@@ -13,6 +13,7 @@ internal static unsafe partial class Win32
     public const int WS_EX_LAYERED = 0x00080000;
     public const int WS_EX_NOACTIVATE = 0x08000000;
 
+    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
 
     public const uint WM_DESTROY = 0x0002;
@@ -120,6 +121,9 @@ internal static unsafe partial class Win32
 
     public const int VK_BACK = 0x08;
     public const int VK_TAB = 0x09;
+    public const int VK_END = 0x23;
+    public const int VK_HOME = 0x24;
+    public const int VK_DELETE = 0x2E;
     public const int VK_RETURN = 0x0D;
     public const int VK_SHIFT = 0x10;
     public const int VK_CONTROL = 0x11;
@@ -510,6 +514,9 @@ internal static unsafe partial class Win32
 
     [LibraryImport("user32.dll")]
     public static partial int GetClassNameW(nint hwnd, char* className, int maxCount);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")]
+    public static partial int GetWindowTextW(nint hwnd, char* text, int maxCount);
 
     [LibraryImport("user32.dll")]
     public static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);

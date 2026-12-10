@@ -141,11 +141,18 @@ public sealed class ImeViewState
     [JsonPropertyName("inputMode")]
     public InputMode InputMode { get; set; }
 
-    [JsonPropertyName("ghostText")]
-    public string? GhostText { get; set; }
+}
 
-    [JsonPropertyName("isAiReranked")]
-    public bool IsAiReranked { get; set; }
+public sealed class LearnedSentence
+{
+    [JsonPropertyName("text")]
+    public string Text { get; init; } = "";
+
+    [JsonPropertyName("pinyin")]
+    public string Pinyin { get; init; } = "";
+
+    [JsonPropertyName("count")]
+    public int Count { get; set; }
 }
 
 public sealed class UserDictEntry
@@ -173,6 +180,15 @@ public sealed class UserDictFile
 
     [JsonPropertyName("trigrams")]
     public Dictionary<string, Dictionary<string, int>> Trigrams { get; set; } = new(StringComparer.Ordinal);
+
+    [JsonPropertyName("sentences")]
+    public List<LearnedSentence> Sentences { get; set; } = [];
+
+    [JsonPropertyName("appWordFreqs")]
+    public Dictionary<string, Dictionary<string, int>> AppWordFreqs { get; set; } = new(StringComparer.Ordinal);
+
+    [JsonPropertyName("fuzzyCounts")]
+    public Dictionary<string, int> FuzzyCounts { get; set; } = new(StringComparer.Ordinal);
 }
 
 public sealed class AppConfig
@@ -240,29 +256,17 @@ public sealed class AppConfig
     [JsonPropertyName("traditionalChinese")]
     public bool TraditionalChinese { get; set; } = false;
 
-    [JsonPropertyName("aiEnabled")]
-    public bool AiEnabled { get; set; } = false;
+    [JsonPropertyName("sentenceMemoryEnabled")]
+    public bool SentenceMemoryEnabled { get; set; } = true;
 
-    [JsonPropertyName("aiSmartAssociationEnabled")]
-    public bool AiSmartAssociationEnabled { get; set; } = true;
+    [JsonPropertyName("appHabitsEnabled")]
+    public bool AppHabitsEnabled { get; set; } = true;
 
-    [JsonPropertyName("aiContextRerankEnabled")]
-    public bool AiContextRerankEnabled { get; set; } = false;
+    [JsonPropertyName("adaptiveFuzzyEnabled")]
+    public bool AdaptiveFuzzyEnabled { get; set; } = true;
 
-    [JsonPropertyName("aiGhostCompletionEnabled")]
-    public bool AiGhostCompletionEnabled { get; set; } = false;
-
-    [JsonPropertyName("aiIdleUnloadMinutes")]
-    public int AiIdleUnloadMinutes { get; set; } = 5;
-
-    [JsonPropertyName("aiTriggerDelayMs")]
-    public int AiTriggerDelayMs { get; set; } = 320;
-
-    [JsonPropertyName("aiModelFileName")]
-    public string AiModelFileName { get; set; } = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
-
-    [JsonPropertyName("aiThreads")]
-    public int AiThreads { get; set; } = 0;
+    [JsonPropertyName("fuzzyOverrides")]
+    public Dictionary<string, bool> FuzzyOverrides { get; set; } = new(StringComparer.Ordinal);
 
     [JsonPropertyName("themeMode")]
     public ThemeMode ThemeMode { get; set; } = ThemeMode.FollowSystem;

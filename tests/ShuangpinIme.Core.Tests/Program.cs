@@ -1,7 +1,6 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using ShuangpinIme.Core.Ai;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
@@ -449,152 +448,196 @@ var emptySession = idleTracker.GetSummary();
 Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySession.TotalChars == 6 &&
     emptySession.PeakCpm == afterPause.PeakCpm, "重置会话后等待打字，保留累计字数和历史最高字速");
 
-// --- Target B: Local AI Prediction Engine Tests ---
+// 13. 普通联想回归与智能习惯
 {
-    var ctxWin = new AiContextWindow(maxChars: 20);
-    ctxWin.Append("今天天气真不错我们去公园玩了一整天特别开心真的很好");
-    Assert(ctxWin.Length == 20 && ctxWin.GetSnapshot().EndsWith("特别开心真的很好"), "AI滑动上下文窗口按上限截断", ctxWin.GetSnapshot());
-    ctxWin.Backspace(2);
-    Assert(ctxWin.GetSnapshot().EndsWith("特别开心真的"), "AI上下文支持退格修正", ctxWin.GetSnapshot());
-    ctxWin.Append("玩\n新的一句");
-    Assert(ctxWin.GetSnapshot() == "新的一句", "AI上下文遇换行自动重置短句语境", ctxWin.GetSnapshot());
-
-    string tempAiDir = Path.Combine(Path.GetTempPath(), $"xs-ai-test-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(tempAiDir);
-    string fakeModel = Path.Combine(tempAiDir, "test.gguf");
-    byte[] ggufBytes = new byte[2048];
-    ggufBytes[0] = (byte)'G'; ggufBytes[1] = (byte)'G'; ggufBytes[2] = (byte)'U'; ggufBytes[3] = (byte)'F';
-    File.WriteAllBytes(fakeModel, ggufBytes);
-    string badModel = Path.Combine(tempAiDir, "bad.gguf");
-    File.WriteAllBytes(badModel, new byte[2048]);
-    try
+    using var assocLexicon = new LexiconStore();
+    assocLexicon.RecordCommit("數據", "", "数据", boostWeight: 100);
+    assocLexicon.RecordCommit("分析", "", "数据");
+    var traditionalEng = new ImeEngine(assocLexicon, xiaohe)
     {
-        Assert(AiModelManager.ValidateGgufMagic(fakeModel) && !AiModelManager.ValidateGgufMagic(badModel),
-            "GGUF 模型文件头魔数校验");
-
-        using var mockBackend = new MockLlmBackend();
-        using var aiSvc = new AiPredictionService(mockBackend)
-        {
-            Enabled = true,
-            ContextRerankEnabled = true,
-            GhostCompletionEnabled = true,
-            IdleUnloadMinutes = 5,
-            TriggerDelayMs = 10,
-            ModelPath = fakeModel
-        };
-        aiSvc.RecordCommittedText("我写了一段深度学");
-
-        var candList = new List<CandidateItem>
-        {
-            new() { Text = "代马", PinyinDisplay = "dai ma", Score = 100, ConsumedLength = 4 },
-            new() { Text = "代码", PinyinDisplay = "dai ma", Score = 95, ConsumedLength = 4 }
-        };
-        var rerankDone = new ManualResetEventSlim(false);
-        List<CandidateItem>? rerankedOut = null;
-        aiSvc.RequestContextRerank("dlma", candList, (_, res) => { rerankedOut = res; rerankDone.Set(); });
-        Assert(rerankDone.Wait(3000) && rerankedOut is { Count: 2 } && rerankedOut[0].Text == "代码" && rerankedOut[0].SourceTag == "AI",
-            "本地 AI 异步语境重排将更契合上下文的候选置顶并标记 AI");
-
-        var ghostDone = new ManualResetEventSlim(false);
-        string? ghostOut = null;
-        aiSvc.RequestGhostCompletion((_, g) => { ghostOut = g; ghostDone.Set(); });
-        Assert(ghostDone.Wait(3000) && ghostOut == "习模型的训练脚本",
-            "本地 AI 异步防抖预测 Tab 幽灵字续写", ghostOut ?? "(null)");
-
-        // Idle auto-unload test
-        Assert(aiSvc.IsModelLoaded, "推理后模型处于已加载状态");
-        Assert(!aiSvc.CheckIdleUnload(DateTime.UtcNow.AddMinutes(2)), "空闲 2 分钟未达阈值不卸载");
-        Assert(aiSvc.CheckIdleUnload(DateTime.UtcNow.AddMinutes(6)) && !aiSvc.IsModelLoaded,
-            "空闲超过 5 分钟自动卸载模型释放内存");
-
-        // Engine stale rerank guard & Tab ghost acceptance
-        var aiEng = new ImeEngine(lexicon, xiaohe) { InputMode = InputMode.HybridShuangpinAndQuanpin };
-        foreach (char ch in "dlma") aiEng.ProcessChar(ch);
-        Assert(!aiEng.TryApplyAiRerank("other", rerankedOut!), "输入已变更时拒绝过期 AI 重排结果");
-        Assert(aiEng.TryApplyAiRerank("dlma", rerankedOut!) && aiEng.GetViewState().IsAiReranked && aiEng.GetViewState().Candidates[0].Text == "代码",
-            "输入匹配时应用 AI 重排结果");
-
-        aiEng.SetGhostText("已经跑通了");
-        string? tabCombined = aiEng.AcceptGhostText();
-        Assert(tabCombined == "代码已经跑通了" && !aiEng.HasGhostText && !aiEng.HasActiveComposition,
-            "组合态按 Tab 一键上屏高亮候选与幽灵续写", tabCombined ?? "(null)");
-
-        aiEng.SetGhostText("非常流畅");
-        string? tabStandalone = aiEng.AcceptGhostText();
-        Assert(tabStandalone == "非常流畅" && !aiEng.HasGhostText,
-            "空闲态按 Tab 一键上屏独立幽灵续写", tabStandalone ?? "(null)");
-
-        Assert(LlamaCppBackend.CleanContinuation("，测试一下续写效果很好哈哈哈哈哈哈哈哈") == "测试一下续写效果很好哈哈哈哈哈",
-            "续写文本清洗前导标点并限制长度");
-        Assert(LlamaCppBackend.CountMeaningfulChars("吗？") < 3 && LlamaCppBackend.CountMeaningfulChars("公园散步。") >= 3,
-            "过滤无价值的过短续写尾巴（如仅 1-2 字）");
-        Assert(LlamaCppBackend.IsLowValueContinuation("可以帮我纠错", "好的，我可以帮你") &&
-            !LlamaCppBackend.IsLowValueContinuation("今天天气真不错，我想去", "公园散步。"),
-            "过滤对话式套话续写，保留自然流畅短语");
-
-        // Regression test: when top candidate already fits context best, FuseScores must NOT shuffle or hijack it
-        var alreadyGood = new List<CandidateItem>
-        {
-            new() { Text = "之类的", PinyinDisplay = "zhi lei de", Score = 150, ConsumedLength = 7 },
-            new() { Text = "直溜儿的", PinyinDisplay = "zhi liu er de", Score = 80, ConsumedLength = 7 }
-        };
-        var noShuffle = AiPredictionService.FuseScores(alreadyGood, [-12.34, -28.76]);
-        Assert(noShuffle.Count == 0, "原首候选已契合语境时 AI 不得乱重排劫持候选");
-
-        // AI Smart Association test (single-step Top-K next words)
-        var assocDone = new ManualResetEventSlim(false);
-        IReadOnlyList<string>? assocWords = null;
-        aiSvc.SmartAssociationEnabled = true;
-        aiSvc.RequestSmartAssociation(5, (_, words) => { assocWords = words; assocDone.Set(); });
-        Assert(assocDone.Wait(3000) && assocWords is { Count: >= 2 } && assocWords[0] == "代码",
-            "本地 AI 单步语境智能联想返回高相关下一词");
-        Assert(aiEng.TryApplyAiAssociations("非常流畅", assocWords!) &&
-            aiEng.GetViewState().IsAssociationMode &&
-            aiEng.GetViewState().Candidates.Any(c => c.Text == "代码" && c.SourceTag == "AI联想"),
-            "AI 语境联想无缝融合进联想候选栏");
-        Assert(!aiEng.TryApplyAiAssociations("非常流畅", ["非常流畅", "流畅", "非常", "非常流畅啊"]),
-            "AI 联想自动过滤与刚输入词相同、重复前缀或子串的无效词");
-
-        aiSvc.ResetContext();
-        aiSvc.RecordCommittedText("我");
-        using var singleCharAssocDone = new ManualResetEventSlim(false);
-        string? assocContext = null;
-        aiSvc.RequestSmartAssociation(5, (context, _) => { assocContext = context; singleCharAssocDone.Set(); });
-        Assert(singleCharAssocDone.Wait(3000) && assocContext == "我", "首个汉字上屏后即可请求 AI 联想");
-
-        using var assocLexicon = new LexiconStore();
-        assocLexicon.RecordCommit("數據", "", "数据", boostWeight: 100);
-        assocLexicon.RecordCommit("分析", "", "数据");
-        var traditionalEng = new ImeEngine(assocLexicon, xiaohe)
-        {
-            InputMode = InputMode.QuanpinOnly,
-            TraditionalChinese = true,
-            TraditionalConverter = text => text.Replace("数据", "數據").Replace("报告", "報告")
-        };
-        foreach (char ch in "shuju") traditionalEng.ProcessChar(ch);
-        string? traditionalCommit = traditionalEng.SelectCandidate(0);
-        var lexiconWords = traditionalEng.GetViewState().Candidates.Select(c => c.Text).ToArray();
-        Assert(traditionalCommit == "數據" &&
-            lexiconWords.Contains("分析") && !lexiconWords.Contains("數據"),
-            "词库联想按实际繁体输出过滤与已上屏词相同的候选",
-            $"committed='{traditionalCommit}', candidates={string.Join(" | ", lexiconWords)}");
-        Assert(!traditionalEng.TryApplyAiAssociations("數據", [" 数据 ", "數據", "分析"]) &&
-            traditionalEng.GetViewState().PreeditDisplay == "联想",
-            "AI 联想过滤无效结果后保留原词库联想");
-        bool applied = traditionalEng.TryApplyAiAssociations("數據", ["数据", "數據", "报告", "報告", "分析"]);
-        var mergedWords = traditionalEng.GetViewState().Candidates.Select(c => c.Text).ToArray();
-        Assert(applied &&
-            traditionalEng.GetViewState().PreeditDisplay == "AI 联想" &&
-            mergedWords.Contains("分析") && mergedWords.Contains("報告") && !mergedWords.Contains("數據") &&
-            mergedWords.Distinct().Count() == mergedWords.Length,
-            "繁体 AI 联想接受实际已上屏词，并按显示文字去重",
-            $"applied={applied}, candidates={string.Join(" | ", mergedWords)}");
-    }
-    finally
-    {
-        try { Directory.Delete(tempAiDir, recursive: true); } catch { }
-    }
+        InputMode = InputMode.QuanpinOnly,
+        TraditionalChinese = true,
+        TraditionalConverter = text => text.Replace("数据", "數據").Replace("报告", "報告")
+    };
+    foreach (char ch in "shuju") traditionalEng.ProcessChar(ch);
+    string? traditionalCommit = traditionalEng.SelectCandidate(0);
+    var lexiconWords = traditionalEng.GetViewState().Candidates.Select(c => c.Text).ToArray();
+    Assert(traditionalCommit == "數據" &&
+        lexiconWords.Contains("分析") && !lexiconWords.Contains("數據"),
+        "词库联想按实际繁体输出过滤与已上屏词相同的候选",
+        $"committed='{traditionalCommit}', candidates={string.Join(" | ", lexiconWords)}");
 }
+
+void Type(ImeEngine ime, string keys)
+{
+    ime.Clear();
+    foreach (char key in keys) ime.ProcessChar(key);
+}
+
+bool CommitWord(ImeEngine ime, string word, Func<string, bool>? send = null)
+{
+    do
+    {
+        int index = ime.GetCurrentPageCandidates().FindIndex(c => c.Text == word);
+        if (index >= 0) return ime.SelectCandidate(index, send) == word;
+    } while (ime.NextPage());
+    return false;
+}
+
+var habitDir = Directory.CreateTempSubdirectory("xs-habit-test-");
+try
+{
+    string fixture = Path.Combine(habitDir.FullName, "habit.dict.yaml");
+    File.WriteAllText(fixture, "---\nname: habit\n...\n我看一下\two kan yi xia\t100000\n马上回\tma shang hui\t100000\n琴\tqin\t180\n");
+    using var habitLex = new LexiconStore();
+    habitLex.LoadRimeYaml(fixture);
+    var clock = new ManualHabitClock();
+    var habitIme = new ImeEngine(habitLex, xiaohe, clock)
+    {
+        InputMode = InputMode.QuanpinOnly,
+        SentenceMemoryEnabled = true,
+        AppHabitsEnabled = true,
+        AdaptiveFuzzyEnabled = true
+    };
+
+    bool CommitSentence(Func<string, bool>? send = null)
+    {
+        Type(habitIme, "wokanyixia");
+        bool start = CommitWord(habitIme, "我看一下", send);
+        Type(habitIme, "mashanghui");
+        return CommitWord(habitIme, "马上回", send) && start;
+    }
+
+    bool RecallSentence(string keys)
+    {
+        Type(habitIme, keys);
+        return habitIme.GetCurrentPageCandidates().Take(2).Any(c => c is { Text: "我看一下马上回", SourceTag: "常用" });
+    }
+
+    Assert(!CommitSentence(_ => false) && habitLex.UnsavedLearningOps == 0 && habitIme.HasActiveComposition,
+        "失败的上屏不记录学习，也不清掉组合");
+    habitIme.ResetInputContext();
+    bool firstSentence = CommitSentence(_ => true);
+    habitIme.EndHabitSentence();
+    Assert(firstSentence && !RecallSentence("wkyxmsh"), "首次分词上屏不产生常用整句");
+    habitIme.ResetInputContext();
+    bool secondSentence = CommitSentence(_ => true);
+    clock.Advance(TimeSpan.FromSeconds(8));
+    habitIme.SettleIdleHabitSentence();
+    Assert(secondSentence && habitLex.Habits.SentenceCount == 1, "8 秒停顿后结算第二次实际整句");
+    Assert(habitIme.NotifyPostCommitBackspace() && habitLex.Habits.SentenceCount == 0,
+        "停顿已经结算时，首次退格也同步撤销刚才的整句");
+    habitIme.ResetInputContext();
+    bool thirdSentence = CommitSentence(_ => true);
+    habitIme.ResetInputContext();
+    Assert(thirdSentence && RecallSentence("wkyxmsh") && RecallSentence("wokanyixiamashanghui"),
+        "整句支持全拼与七字简拼召回并在前两位标记常用");
+    habitIme.InputMode = InputMode.ShuangpinOnly;
+    Assert(RecallSentence("wokjyixxmauhhv"), "小鹤双拼召回常用整句");
+    habitIme.InputMode = InputMode.QuanpinOnly;
+
+    bool scopedChoices = true;
+    foreach (var (scene, choice) in new[] { ("chat", "亲"), ("code", "琴") })
+    {
+        habitIme.AppScene = scene;
+        for (int i = 0; i < 8; i++)
+        {
+            habitIme.ResetInputContext();
+            Type(habitIme, "qin");
+            scopedChoices &= CommitWord(habitIme, choice);
+        }
+    }
+    habitIme.ResetInputContext();
+    Type(habitIme, "qin");
+    Assert(scopedChoices && habitIme.GetCurrentPageCandidates()[0].Text == "琴", "编程应用优先自己的同音词");
+    habitIme.ResetInputContext();
+    habitIme.AppScene = "chat";
+    Type(habitIme, "qin");
+    Assert(habitIme.GetCurrentPageCandidates()[0].Text == "亲" && habitLex.UserLearnedCount == 0,
+        "切到聊天应用生效，场景词频不会写入全局词频");
+    string dictPath = Path.Combine(habitDir.FullName, "user_dict.json");
+    habitLex.SaveUserDict(dictPath);
+    var beforeRollback = System.Text.Json.JsonSerializer.Deserialize(File.ReadAllText(dictPath), CoreJsonContext.Default.UserDictFile);
+    int chatCount = beforeRollback!.AppWordFreqs["chat"]["亲|qin"];
+    habitIme.ResetInputContext();
+    Type(habitIme, "qin");
+    bool extraChatCommit = CommitWord(habitIme, "亲");
+    habitIme.AppScene = "doc";
+    Assert(extraChatCommit && habitIme.NotifyPostCommitBackspace(), "已切换场景时按原选词场景撤销");
+
+    bool CorrectFuzzy(Func<string, bool>? send = null)
+    {
+        habitIme.ResetInputContext();
+        Type(habitIme, "qin");
+        habitIme.Backspace();
+        foreach (char key in "ng") habitIme.ProcessChar(key);
+        return CommitWord(habitIme, "清", send);
+    }
+
+    Assert(!CorrectFuzzy(_ => false) && habitLex.Habits.GetFuzzyCount("in/ing") == 0,
+        "失败的模糊音修正不上报计数");
+    Assert(CorrectFuzzy() && CorrectFuzzy() && !habitIme.IsFuzzyPairActive("in/ing") &&
+        CorrectFuzzy() && habitIme.IsFuzzyPairActive("in/ing"), "同一模糊音成功修正三次后开启");
+    Assert(habitIme.NotifyPostCommitBackspace() && !habitIme.IsFuzzyPairActive("in/ing") && CorrectFuzzy(),
+        "立即退格可撤销触发自动开启的那次修正");
+    habitIme.ResetInputContext();
+    Type(habitIme, "qin");
+    var candidates = new List<CandidateItem>();
+    do { candidates.AddRange(habitIme.GetCurrentPageCandidates()); } while (habitIme.NextPage());
+    Assert(candidates[0].SourceTag != "模糊音" && candidates.Any(c => c.Text == "清" && c.SourceTag == "模糊音"),
+        "精确候选先展示，模糊音召回目标同音字");
+    habitIme.FuzzyOverrides = new Dictionary<string, bool> { ["in/ing"] = false, ["z/zh"] = true };
+    Assert(!habitIme.IsFuzzyPairActive("in/ing") && habitIme.IsFuzzyPairActive("z/zh"), "手动开关覆盖自动学习");
+
+    habitIme.ResetInputContext();
+    habitIme.LearnFromCommits = false;
+    int previousOps = habitLex.UnsavedLearningOps;
+    Type(habitIme, "qin");
+    Assert(CommitWord(habitIme, "亲") && habitLex.UnsavedLearningOps == previousOps, "停学时仍能输入且不写学习记录");
+
+    habitLex.RecordCommit("词库", "ci ku", null, boostWeight: 8);
+    habitLex.SaveUserDict(dictPath);
+    var saved = System.Text.Json.JsonSerializer.Deserialize(File.ReadAllText(dictPath), CoreJsonContext.Default.UserDictFile);
+    Assert(saved is not null && saved.AppWordFreqs["chat"]["亲|qin"] == chatCount &&
+        !saved.AppWordFreqs["doc"].ContainsKey("亲|qin"), "退格仅扣减上屏时的聊天场景词频");
+    using var reloaded = new LexiconStore();
+    reloaded.LoadRimeYaml(fixture);
+    reloaded.LoadUserDict(dictPath);
+    var persisted = new ImeEngine(reloaded, xiaohe)
+    {
+        InputMode = InputMode.QuanpinOnly, SentenceMemoryEnabled = true, AdaptiveFuzzyEnabled = true,
+        AppHabitsEnabled = true, AppScene = "code"
+    };
+    Type(persisted, "qin");
+    Assert(reloaded.Habits.SentenceCount == 1 && persisted.IsFuzzyPairActive("in/ing") &&
+        persisted.GetCurrentPageCandidates()[0].Text == "琴" && reloaded.UserLearnedCount == 1,
+        "重启后恢复整句、分应用词频和模糊音，原个人词库仍可读");
+    persisted.ClearHabitLearning();
+    Assert(reloaded.Habits.SentenceCount == 0 && !persisted.IsFuzzyPairActive("in/ing") && reloaded.UserLearnedCount == 1,
+        "清空智能习惯保留旧版个人词库");
+
+    bool pickedAssociations = true;
+    for (int i = 0; i < 2; i++)
+    {
+        Type(persisted, "women");
+        pickedAssociations &= CommitWord(persisted, "我们") && persisted.GetViewState().IsAssociationMode &&
+            CommitWord(persisted, "今天");
+        persisted.ResetInputContext();
+    }
+    Type(persisted, "wmjt");
+    Assert(pickedAssociations && persisted.GetCurrentPageCandidates().Take(2).Any(c => c is { Text: "我们今天", SourceTag: "常用" }),
+        "普通词库联想实际选出的汉字也能记进整句");
+}
+finally
+{
+    Directory.Delete(habitDir.FullName, recursive: true);
+}
+
+var legacyAiCfg = System.Text.Json.JsonSerializer.Deserialize(
+    """{"aiEnabled":true,"aiModelFileName":"old.gguf","aiThreads":4,"imeEnabled":false}""",
+    CoreJsonContext.Default.AppConfig);
+Assert(legacyAiCfg is { ImeEnabled: false, SentenceMemoryEnabled: true, AppHabitsEnabled: true, AdaptiveFuzzyEnabled: true },
+    "旧配置的 AI 字段被忽略，原有有效字段继续生效");
 
 // 14. 外观主题、自定义颜色与缩放配置序列化测试
 var legacyCfg = System.Text.Json.JsonSerializer.Deserialize("{}", CoreJsonContext.Default.AppConfig);
@@ -674,36 +717,12 @@ Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 
-sealed class MockLlmBackend : ILocalLlmBackend
+sealed class ManualHabitClock : TimeProvider
 {
-    public bool IsRuntimeAvailable => true;
-    public bool IsLoaded { get; private set; }
-    public string? LoadedModelPath { get; private set; }
-    public string? LastError => null;
-
-    public bool TryLoad(string modelPath, int threads, int contextSize = 512)
-    {
-        IsLoaded = true;
-        LoadedModelPath = modelPath;
-        return true;
-    }
-
-    public void Unload()
-    {
-        IsLoaded = false;
-        LoadedModelPath = null;
-    }
-
-    public double[]? ScoreCandidates(string context, IReadOnlyList<string> candidates, CancellationToken ct) =>
-        candidates.Select(c => c == "代码" ? -0.8 : -4.5).ToArray();
-
-    public string? PredictContinuation(string context, int maxTokens, CancellationToken ct) =>
-        "习模型的训练脚本";
-
-    public IReadOnlyList<string>? PredictNextWords(string context, int topK, CancellationToken ct) =>
-        ["代码", "模型", "算法"];
-
-    public void Dispose() => Unload();
+    private long _timestamp;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => _timestamp;
+    public void Advance(TimeSpan duration) => _timestamp += duration.Ticks;
 }
 
 sealed class TestUpdateServer(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler

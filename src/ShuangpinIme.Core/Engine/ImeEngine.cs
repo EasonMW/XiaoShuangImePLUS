@@ -4,7 +4,7 @@ using ShuangpinIme.Core.Pinyin;
 
 namespace ShuangpinIme.Core.Engine;
 
-public sealed class ImeEngine
+public sealed partial class ImeEngine
 {
     public LexiconStore Lexicon { get; }
     public ShuangpinScheme ActiveScheme { get; set; }
@@ -18,7 +18,6 @@ public sealed class ImeEngine
     private string _rawInput = "";
     private string? _prev2CommittedWord;
     private string? _lastCommittedWord;
-    private (string Word, string Pinyin, string? Prev, string? Prev2, int Boost)? _lastCommitLearning;
     private string _pendingPhraseText = "";
     private string _pendingPhrasePinyin = "";
     private List<CandidateItem> _allCandidates = [];
@@ -26,49 +25,38 @@ public sealed class ImeEngine
     private int _highlightIndex;
     private bool _isAssociationMode;
     private string _preeditDisplay = "";
-    private string? _ghostText;
-    private bool _isAiReranked;
 
-    public ImeEngine(LexiconStore lexicon, ShuangpinScheme activeScheme)
+    public ImeEngine(LexiconStore lexicon, ShuangpinScheme activeScheme, TimeProvider? timeProvider = null)
     {
         Lexicon = lexicon;
         ActiveScheme = activeScheme;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public bool HasActiveComposition => _rawInput.Length > 0;
     public bool HasCandidates => _allCandidates.Count > 0;
-    public bool HasGhostText => !string.IsNullOrEmpty(_ghostText);
     public string RawInput => _rawInput;
-    public string? GhostText => _ghostText;
 
     public void Clear()
     {
         _rawInput = "";
         _preeditDisplay = "";
+        _spellingBeforeBackspace = null;
         _pendingPhraseText = "";
         _pendingPhrasePinyin = "";
         _allCandidates.Clear();
         _pageIndex = 0;
         _highlightIndex = 0;
         _isAssociationMode = false;
-        _ghostText = null;
-        _isAiReranked = false;
     }
 
     public void ResetInputContext()
     {
+        EndHabitSentence();
         Clear();
         _prev2CommittedWord = null;
         _lastCommittedWord = null;
         _lastCommitLearning = null;
-    }
-
-    public bool NotifyPostCommitBackspace()
-    {
-        if (_lastCommitLearning is not { } last) return false;
-        _lastCommitLearning = null;
-        Lexicon.RevertCommitLearning(last.Word, last.Pinyin, last.Prev, last.Boost, last.Prev2);
-        return true;
     }
 
     public void DismissAssociation()
@@ -85,9 +73,9 @@ public sealed class ImeEngine
     public void ProcessChar(char ch)
     {
         _isAssociationMode = false;
-        _ghostText = null;
-        _isAiReranked = false;
+        SettleIdleHabitSentence();
         _lastCommitLearning = null;
+        _settledSentence = null;
         _rawInput += char.ToLowerInvariant(ch);
         _pageIndex = 0;
         _highlightIndex = 0;
@@ -96,19 +84,23 @@ public sealed class ImeEngine
 
     public bool Backspace()
     {
-        _ghostText = null;
-        _isAiReranked = false;
         if (_rawInput.Length == 0)
         {
             DismissAssociation();
             return false;
         }
 
+        if (AdaptiveFuzzyEnabled && LearnFromCommits)
+            _spellingBeforeBackspace ??= _rawInput;
         _rawInput = _rawInput[..^1];
         _pageIndex = 0;
         _highlightIndex = 0;
         if (_rawInput.Length == 0)
+        {
+            string? original = _spellingBeforeBackspace;
             Clear();
+            _spellingBeforeBackspace = original;
+        }
         else
             RebuildCandidates();
         return true;
@@ -151,11 +143,12 @@ public sealed class ImeEngine
     {
         if (_rawInput.Length == 0) return null;
         string raw = _rawInput;
+        EndHabitSentence();
         Clear();
         return raw;
     }
 
-    public string? SelectCandidate(int indexOnPage)
+    public string? SelectCandidate(int indexOnPage, Func<string, bool>? sendOutput = null)
     {
         if (indexOnPage < 0 || indexOnPage >= PageSize) return null;
 
@@ -166,17 +159,13 @@ public sealed class ImeEngine
         string committed = chosen.Text;
         string committedOutput = ApplyOutputTransform(committed);
 
-        // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
-        int boost = globalIdx > 0 ? 3 : 1;
-        if (LearnFromCommits)
-        {
-            Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost, _prev2CommittedWord);
-            _lastCommitLearning = (committed, chosen.PinyinDisplay, _lastCommittedWord, _prev2CommittedWord, boost);
-        }
-        _prev2CommittedWord = _lastCommittedWord;
-        _lastCommittedWord = committed;
+        if (sendOutput is not null && !sendOutput(committedOutput)) return null;
 
-        if (!_isAssociationMode && !string.IsNullOrWhiteSpace(chosen.PinyinDisplay))
+        bool completesComposition = _isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length;
+        // Non-top selection signals a stronger preference for the chosen word.
+        int boost = globalIdx > 0 ? 3 : 1;
+
+        if (LearnFromCommits && !_isAssociationMode && !string.IsNullOrWhiteSpace(chosen.PinyinDisplay))
         {
             _pendingPhraseText += committed;
             _pendingPhrasePinyin = string.IsNullOrEmpty(_pendingPhrasePinyin)
@@ -184,14 +173,12 @@ public sealed class ImeEngine
                 : $"{_pendingPhrasePinyin} {chosen.PinyinDisplay}";
         }
 
-        if (_isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length)
+        LearnCandidate(chosen, committedOutput, boost, completesComposition);
+        _prev2CommittedWord = LearnFromCommits ? _lastCommittedWord : null;
+        _lastCommittedWord = LearnFromCommits ? committed : null;
+
+        if (completesComposition)
         {
-            // Automatic phrase learning: if user assembled a multi-part phrase (2..8 chars), learn it!
-            if (LearnFromCommits && _pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 8 &&
-                _pendingPhraseText != committed && !string.IsNullOrWhiteSpace(_pendingPhrasePinyin))
-            {
-                Lexicon.RecordCommit(_pendingPhraseText, _pendingPhrasePinyin, null, boostWeight: 3);
-            }
             Clear();
             TriggerAssociation(committed, committedOutput);
         }
@@ -265,95 +252,6 @@ public sealed class ImeEngine
         return converted;
     }
 
-    public IReadOnlyList<CandidateItem> GetTopCandidatesSnapshot(int maxCount = 6)
-    {
-        if (_isAssociationMode || _allCandidates.Count == 0) return [];
-        int take = Math.Min(maxCount, _allCandidates.Count);
-        var list = new List<CandidateItem>(take);
-        for (int i = 0; i < take; i++)
-            list.Add(_allCandidates[i]);
-        return list;
-    }
-
-    public bool TryApplyAiRerank(string expectedRawInput, IReadOnlyList<CandidateItem> rerankedTop)
-    {
-        if (_isAssociationMode || _pageIndex != 0 || rerankedTop.Count == 0) return false;
-        if (!string.Equals(_rawInput, expectedRawInput, StringComparison.Ordinal)) return false;
-
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        var merged = new List<CandidateItem>(_allCandidates.Count);
-        foreach (var item in rerankedTop)
-        {
-            if (used.Add(item.Text))
-                merged.Add(item);
-        }
-        foreach (var existing in _allCandidates)
-        {
-            if (used.Add(existing.Text))
-                merged.Add(existing);
-        }
-
-        _allCandidates = merged;
-        _isAiReranked = true;
-        return true;
-    }
-
-    public bool TryApplyAiAssociations(string expectedLastCommitted, IReadOnlyList<string> aiWords)
-    {
-        if (HasActiveComposition || aiWords.Count == 0 || _lastCommittedWord is not { } lastCommitted) return false;
-        string committedOutput = ApplyOutputTransform(lastCommitted);
-        if (!string.Equals(committedOutput, expectedLastCommitted, StringComparison.Ordinal) &&
-            !string.Equals(lastCommitted, expectedLastCommitted, StringComparison.Ordinal)) return false;
-
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        var merged = new List<CandidateItem>(PageSize * 2);
-
-        // Keep top personal/lexicon associations first (at most 2) so personal habits stay prioritized
-        if (_isAssociationMode)
-        {
-            foreach (var existing in _allCandidates)
-            {
-                if (existing.SourceTag == "AI联想") continue;
-                string output = ApplyOutputTransform(existing.Text);
-                if (!IsRedundantAssociation(committedOutput, output) && used.Add(output))
-                {
-                    merged.Add(existing);
-                    if (merged.Count >= 2) break;
-                }
-            }
-        }
-
-        int lexiconCount = merged.Count;
-        double score = 900.0;
-        foreach (var aiWord in aiWords)
-        {
-            if (string.IsNullOrWhiteSpace(aiWord)) continue;
-            string word = aiWord.Trim();
-            string output = ApplyOutputTransform(word);
-            if (IsRedundantAssociation(committedOutput, output) || !used.Add(output))
-                continue;
-            merged.Add(new CandidateItem
-            {
-                Text = word,
-                PinyinDisplay = "",
-                SourceTag = "AI联想",
-                Score = score,
-                ConsumedLength = 0
-            });
-            score -= 10.0;
-            if (merged.Count >= PageSize * 2) break;
-        }
-
-        if (merged.Count == lexiconCount) return false;
-
-        _allCandidates = merged;
-        _isAssociationMode = true;
-        _preeditDisplay = "AI 联想";
-        _pageIndex = 0;
-        _highlightIndex = 0;
-        return true;
-    }
-
     internal static bool IsRedundantAssociation(string committedWord, string candidate)
     {
         if (string.IsNullOrWhiteSpace(candidate)) return true;
@@ -371,36 +269,6 @@ public sealed class ImeEngine
         return false;
     }
 
-    public void SetGhostText(string? ghostText)
-    {
-        _ghostText = string.IsNullOrWhiteSpace(ghostText) ? null : ghostText.Trim();
-    }
-
-    public void DismissGhostText()
-    {
-        _ghostText = null;
-    }
-
-    public string? AcceptGhostText()
-    {
-        if (string.IsNullOrEmpty(_ghostText)) return null;
-        string ghost = _ghostText;
-        _ghostText = null;
-
-        if (HasActiveComposition && _allCandidates.Count > 0)
-        {
-            string? committed = SelectCandidate(_highlightIndex);
-            _ghostText = null;
-            DismissAssociation();
-            string ghostOut = ApplyOutputTransform(ghost);
-            return string.IsNullOrEmpty(committed) ? ghostOut : committed + ghostOut;
-        }
-
-        DismissAssociation();
-        _lastCommittedWord = ghost;
-        return ApplyOutputTransform(ghost);
-    }
-
     public ImeViewState GetViewState() => new()
     {
         RawInput = _rawInput,
@@ -413,9 +281,7 @@ public sealed class ImeEngine
         IsAssociationMode = _isAssociationMode,
         IsChineseMode = IsChineseMode,
         ActiveSchemeName = ActiveScheme.Name,
-        InputMode = InputMode,
-        GhostText = string.IsNullOrEmpty(_ghostText) ? null : ApplyOutputTransform(_ghostText),
-        IsAiReranked = _isAiReranked
+        InputMode = InputMode
     };
 
     private void RebuildCandidates()
@@ -435,6 +301,14 @@ public sealed class ImeEngine
 
         string? bestPreedit = null;
         double bestPreeditScore = double.NegativeInfinity;
+        bool recallSentences = SentenceMemoryEnabled && LearnFromCommits && Lexicon.Habits.SentenceCount != 0 && (runShuangpin || runQuanpin);
+        int activeFuzzyPairs = runQuanpin || runShuangpin ? GetActiveFuzzyPairs() : 0;
+        string compactInput = recallSentences ? _rawInput.Replace("'", "", StringComparison.Ordinal) : "";
+        LearnedSentence? learned = recallSentences && compactInput.Length >= 4
+            ? Lexicon.Habits.FindSentence(compactInput, allowFullPinyin: runQuanpin)
+            : null;
+        SyllableSegmentation? fuzzySegment = null;
+        double fuzzySegmentScore = double.NegativeInfinity;
 
         if (runWubi && _rawInput.Length <= 4 && !_rawInput.Contains(';'))
         {
@@ -459,6 +333,18 @@ public sealed class ImeEngine
                     bestPreeditScore = topScore;
                     bestPreedit = FormatPreedit(seg);
                 }
+                if ((recallSentences || activeFuzzyPairs != 0) && IsCompleteSpelling(seg))
+                {
+                    if (recallSentences && seg.Syllables.Length is >= 4 and <= 12 &&
+                        Lexicon.Habits.FindSentence(string.Concat(seg.Syllables), allowFullPinyin: true, allowInitials: false) is { } match &&
+                        (learned is null || match.Count > learned.Count))
+                        learned = match;
+                    if (activeFuzzyPairs != 0 && (fuzzySegment is null || topScore > fuzzySegmentScore))
+                    {
+                        fuzzySegment = seg;
+                        fuzzySegmentScore = topScore;
+                    }
+                }
                 MergeCandidates(merged, items);
             }
         }
@@ -481,6 +367,11 @@ public sealed class ImeEngine
                     bestPreeditScore = topScore;
                     bestPreedit = FormatPreedit(seg);
                 }
+                if (activeFuzzyPairs != 0 && IsCompleteSpelling(seg) && (fuzzySegment is null || topScore > fuzzySegmentScore))
+                {
+                    fuzzySegment = seg;
+                    fuzzySegmentScore = topScore;
+                }
                 MergeCandidates(merged, items);
             }
         }
@@ -499,19 +390,24 @@ public sealed class ImeEngine
                         PinyinDisplay = pyKey,
                         ShapeCode = e.ShapeCode,
                         SourceTag = "补全",
-                        Score = Lexicon.GetEffectiveScore(e, pyKey),
+                        Score = ScoreWord(e, pyKey),
                         ConsumedLength = len
                     };
                 }
             }
         }
 
+        if (fuzzySegment is not null)
+            AddFuzzyCandidates(merged, fuzzySegment, activeFuzzyPairs);
+
         _allCandidates = merged.Values
             .OrderByDescending(c => c.ConsumedLength == _rawInput.Length ? 1 : 0)
+            .ThenByDescending(c => c.SourceTag != "模糊音")
             .ThenByDescending(c => c.Score)
             .Take(100)
             .ToList();
 
+        InsertLearnedSentence(learned);
         _preeditDisplay = bestPreedit ?? _rawInput;
     }
 
@@ -522,12 +418,12 @@ public sealed class ImeEngine
         topScore = double.NegativeInfinity;
 
         var exact = Lexicon.LookupWubiExact(code)
-            .OrderByDescending(e => Lexicon.GetEffectiveScore(e, code))
+            .OrderByDescending(e => ScoreWord(e, code))
             .Take(35);
 
         foreach (var e in exact)
         {
-            double s = Lexicon.GetEffectiveScore(e, code) + modeBonus + 55.0;
+            double s = ScoreWord(e, code) + modeBonus + 55.0;
             if (s > topScore) topScore = s;
             results.Add(new CandidateItem
             {
@@ -542,9 +438,9 @@ public sealed class ImeEngine
 
         if (results.Count < 15 && code.Length < 4)
         {
-            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 20).OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.Code)))
+            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 20).OrderByDescending(x => ScoreWord(x.Entry, x.Code)))
             {
-                double s = Lexicon.GetEffectiveScore(e, wbCode) + modeBonus + 5.0;
+                double s = ScoreWord(e, wbCode) + modeBonus + 5.0;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -559,9 +455,9 @@ public sealed class ImeEngine
         }
         else if (code.Contains('z'))
         {
-            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 25).OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.Code)))
+            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 25).OrderByDescending(x => ScoreWord(x.Entry, x.Code)))
             {
-                double s = Lexicon.GetEffectiveScore(e, wbCode) + modeBonus + 30.0;
+                double s = ScoreWord(e, wbCode) + modeBonus + 30.0;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -618,7 +514,7 @@ public sealed class ImeEngine
                 bool prefixMatch = e.ShapeCode.StartsWith(seg.ShapeFilter, StringComparison.OrdinalIgnoreCase);
                 if (!fullMatch && !prefixMatch) continue;
 
-                double s = Lexicon.GetEffectiveScore(e, sylKey) + modeBonus + (fullMatch ? 35.0 : 18.0);
+                double s = ScoreWord(e, sylKey) + modeBonus + (fullMatch ? 35.0 : 18.0);
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -638,7 +534,7 @@ public sealed class ImeEngine
         {
             foreach (var (pyKey, e) in LookupTopSingleCharsByPrefix(seg.TrailingPartial, 35))
             {
-                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus - 10.0;
+                double s = ScoreWord(e, pyKey) + modeBonus - 10.0;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -659,9 +555,9 @@ public sealed class ImeEngine
 
         if (!hasTrailing)
         {
-            foreach (var e in Lexicon.LookupExact(fullKey).OrderByDescending(x => Lexicon.GetEffectiveScore(x, fullKey)).Take(60))
+            foreach (var e in LookupHabitExact(fullKey).OrderByDescending(x => ScoreWord(x, fullKey)).Take(60))
             {
-                double s = Lexicon.GetEffectiveScore(e, fullKey) + modeBonus + 40.0 + seg.Syllables.Length * 6.0;
+                double s = ScoreWord(e, fullKey) + modeBonus + 40.0 + seg.Syllables.Length * 6.0;
                 if (_lastCommittedWord is not null)
                     s += Lexicon.GetNgramBonus(_prev2CommittedWord, _lastCommittedWord, e.Text);
                 if (s > topScore) topScore = s;
@@ -698,7 +594,7 @@ public sealed class ImeEngine
                     }
                 }
 
-                foreach (var e in initMatches.OrderByDescending(x => Lexicon.GetEffectiveScore(x, initKey)))
+                foreach (var e in initMatches.OrderByDescending(x => ScoreWord(x, initKey)))
                 {
                     if (fullCharFilters is not null)
                     {
@@ -713,7 +609,7 @@ public sealed class ImeEngine
                     }
 
                     double bonus = fullCharFilters is not null ? 32.0 : 18.0;
-                    double s = Lexicon.GetEffectiveScore(e, initKey) + modeBonus + bonus;
+                    double s = ScoreWord(e, initKey) + modeBonus + bonus;
                     if (s > topScore) topScore = s;
                     results.Add(new CandidateItem
                     {
@@ -735,12 +631,12 @@ public sealed class ImeEngine
             // Longer phrases can fill the lookup limit before later syllables are reached.
             foreach (var (pyKey, e) in Lexicon.LookupPrefix(phrasePrefix, 180)
                 .Union(Lexicon.LookupPrefix(phrasePrefix, 180, matchSameSyllableCount: true))
-                .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
+                .OrderByDescending(x => ScoreWord(x.Entry, x.PinyinKey))
                 .Take(20))
             {
                 int pySylCount = pyKey.Count(c => c == ' ') + 1;
                 double lenBonus = pySylCount == seg.Syllables.Length + 1 ? 36.0 : 12.0;
-                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus + lenBonus;
+                double s = ScoreWord(e, pyKey) + modeBonus + lenBonus;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -794,13 +690,13 @@ public sealed class ImeEngine
                 while (rawOffset < rawLen && _rawInput[rawOffset] == '\'') rawOffset++;
                 consumed = rawOffset;
             }
-            var subMatches = Lexicon.LookupExact(subKey)
-                .OrderByDescending(e => Lexicon.GetEffectiveScore(e, subKey))
+            var subMatches = LookupHabitExact(subKey)
+                .OrderByDescending(e => ScoreWord(e, subKey))
                 .Take(take == 1 ? 30 : 10);
 
             foreach (var e in subMatches)
             {
-                double s = Lexicon.GetEffectiveScore(e, subKey) + modeBonus - (seg.Syllables.Length - take) * 8.0;
+                double s = ScoreWord(e, subKey) + modeBonus - (seg.Syllables.Length - take) * 8.0;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -857,10 +753,10 @@ public sealed class ImeEngine
 
                 if (!spanHasPartial)
                 {
-                    var matches = Lexicon.LookupExact(key);
+                    var matches = LookupHabitExact(key);
                     if (matches.Count == 0) continue;
                     topMatches = matches
-                        .OrderByDescending(m => Lexicon.GetEffectiveScore(m, key))
+                        .OrderByDescending(m => ScoreWord(m, key))
                         .Take(span == 1 ? 3 : 2)
                         .ToList();
                 }
@@ -893,7 +789,7 @@ public sealed class ImeEngine
                         string pref = string.Join(' ', syllables, i, span);
                         topMatches = Lexicon.LookupPrefix(pref, 80, matchSameSyllableCount: true)
                             .Where(x => x.Entry.Text.Length == span)
-                            .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
+                            .OrderByDescending(x => ScoreWord(x.Entry, x.PinyinKey))
                             .Take(2)
                             .Select(x => x.Entry)
                             .ToList();
@@ -919,7 +815,7 @@ public sealed class ImeEngine
 
                         topMatches = initList
                             .Where(e => e.Text.Length == span)
-                            .OrderByDescending(e => Lexicon.GetEffectiveScore(e, initKey))
+                            .OrderByDescending(e => ScoreWord(e, initKey))
                             .Take(2)
                             .ToList();
                         if (topMatches.Count == 0) continue;
@@ -945,7 +841,7 @@ public sealed class ImeEngine
                 {
                     foreach (var m in topMatches)
                     {
-                        double baseScore = Lexicon.GetEffectiveScore(m, key);
+                        double baseScore = ScoreWord(m, key);
                         double step = baseScore * span + spanCohesionBonus - wordInsertionPenalty - partialPenalty;
                         if (!string.IsNullOrEmpty(cur.LastWord))
                             step += Lexicon.GetNgramBonus(cur.Prev2Word, cur.LastWord, m.Text);
@@ -981,7 +877,7 @@ public sealed class ImeEngine
             foreach (var e in Lexicon.LookupExact(syl))
             {
                 if (e.Text.Length != 1) continue;
-                double sc = Lexicon.GetEffectiveScore(e, syl);
+                double sc = ScoreWord(e, syl);
                 if (!bestByChar.TryGetValue(e.Text, out var cur) || sc > cur.Score)
                     bestByChar[e.Text] = (syl, e, sc);
                 if (++taken >= 5) break;

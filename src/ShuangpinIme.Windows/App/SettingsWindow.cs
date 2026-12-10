@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using ShuangpinIme.Core.Ai;
+using ShuangpinIme.Core.Pinyin;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Windows.Native;
 using ShuangpinIme.Windows.Rendering;
@@ -51,14 +51,15 @@ internal enum SettingsAction
     ToggleTraditional,
     CheckAppUpdate,
     ResetTypingStats,
-    ToggleAiEnabled,
-    ToggleAiSmartAssoc,
-    ToggleAiRerank,
-    ToggleAiGhost,
-    SetAiIdleUnload,
-    DownloadAiAssets,
-    ImportLocalAiModel,
-    UnloadAiModelNow,
+    ToggleSentenceMemory,
+    ToggleAppHabits,
+    ToggleAdaptiveFuzzy,
+    ToggleFuzzyPair,
+    ManageSentences,
+    SentencePage,
+    DeleteSentence,
+    CloseSentences,
+    ClearHabits,
     DialogPrimary,
     DialogDismiss
 }
@@ -114,11 +115,13 @@ internal sealed unsafe class SettingsWindow : IDisposable
     private string? _dialogSecondaryLabel;
     private Action? _dialogPrimaryAction;
     private bool _dialogIsError;
+    private bool _manageSentences;
+    private int _sentencePage;
+    private IReadOnlyList<LearnedSentence> _visibleSentences = [];
 
     public bool IsVisible => _hwnd != 0 && _isVisible;
 
-    private static readonly string[] TabNames = ["输入方案", "AI 预测", "主题与美化", "键盘提示窗", "打字评分", "词库与更新", "系统与常规"];
-    private static readonly (string Label, int Minutes)[] IdleUnloadItems = [("3 分钟", 3), ("5 分钟", 5), ("10 分钟", 10), ("常驻", 0)];
+    private static readonly string[] TabNames = ["输入方案", "智能习惯", "主题与美化", "键盘提示窗", "打字评分", "词库与更新", "系统与常规"];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
     [
         (InputMode.HybridShuangpinAndQuanpin, "双拼 + 全拼混输", "同时支持双拼与全拼"),
@@ -375,7 +378,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             switch (_activeTab)
             {
                 case 0: DrawSchemesTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
-                case 1: DrawAiTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+                case 1: DrawHabitsTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
                 case 2: DrawBeautifyTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
                 case 3: DrawHudTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
                 case 4: DrawStatsTab(g, cx, cy, cw, s, th, fBrand, fSection, fItemBold, fItem, fSub, fStat); break;
@@ -385,6 +388,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
             if (_dialogTitle is not null)
                 DrawModalOverlay(g, w, h, s, th, fSection, fItemBold, fItem);
+            else if (_manageSentences)
+                DrawSentencesOverlay(g, w, h, s, th, fSection, fItem, fSub);
         }
         finally
         {
@@ -899,7 +904,6 @@ internal sealed unsafe class SettingsWindow : IDisposable
         string[] shortcuts =
         [
             "左 Shift 单击 / Ctrl+Alt+Space  →  切换 中 / 英",
-            "Tab  →  一键接受 AI 幽灵字整句续写",
             "Ctrl + .  →  中/英标点   |   Shift + Space  →  半/全角",
             "Ctrl + Shift + F  →  简/繁切换   |   [ / ]  →  候选翻页",
             "Ctrl + Alt + P  →  键盘提示   |   Ctrl + 滚轮 / 拖右下角  →  调大小"
@@ -912,100 +916,88 @@ internal sealed unsafe class SettingsWindow : IDisposable
         }
     }
 
-    private void DrawAiTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
+    private void DrawHabitsTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
     {
         var cfg = _host.Config;
-        var st = _host.GetAiStatus();
-        var assets = _host.GetAiAssetsStatus();
+        DrawText(g, "智能习惯", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 34f * s;
 
-        DrawText(g, "本地 AI 小模型预测（完全离线 · 零隐私外传）", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
-        y += 30f * s;
+        float gap = 8f * s;
+        float cardWidth = (w - 2 * gap) / 3;
+        float cardHeight = 74f * s;
+        int activeCount = FuzzyPinyin.PairNames.Count(_host.IsFuzzyPairActive);
+        DrawStatCard(g, x, y, cardWidth, cardHeight, s, th, _host.LearnedSentenceCount.ToString("N0"), "常用整句", th.TextPrimary, fSec, fSub);
+        DrawStatCard(g, x + cardWidth + gap, y, cardWidth, cardHeight, s, th, _host.AppSceneLabel, "应用场景", th.TextPrimary, fSec, fSub);
+        DrawStatCard(g, x + 2 * (cardWidth + gap), y, cardWidth, cardHeight, s, th, activeCount.ToString(), "已启用模糊音", th.TextPrimary, fSec, fSub);
 
-        // Status banner card
-        float cardH = 74f * s;
-        uint borderCol = st.Status switch
+        y += cardHeight + 12f * s;
+        y = DrawToggleRow(g, x, y, w, s, th, "个人整句与口癖自动沉淀", "4–12 字短句重复上屏两次后可用简拼召回", cfg.SentenceMemoryEnabled, SettingsAction.ToggleSentenceMemory, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "分应用独立习惯感知", "聊天、编程和办公使用各自的选词频率", cfg.AppHabitsEnabled, SettingsAction.ToggleAppHabits, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "隐式手误与模糊音自适配", "同一组拼音退格改拼并上屏三次后自动开启", cfg.AdaptiveFuzzyEnabled, SettingsAction.ToggleAdaptiveFuzzy, fBold, fSub);
+
+        DrawText(g, "模糊音", fBold, th.TextPrimary, new RectF(x, y, w, 23f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 25f * s;
+        var pairs = FuzzyPinyin.PairNames;
+        float chipGap = 5f * s;
+        float chipWidth = (w - chipGap * (pairs.Count - 1)) / pairs.Count;
+        for (int i = 0; i < pairs.Count; i++)
         {
-            AiRuntimeStatus.Ready => Argb(255, 16, 185, 129),
-            AiRuntimeStatus.Standby => Argb(255, 139, 92, 246),
-            AiRuntimeStatus.Error => Argb(255, 239, 68, 68),
-            _ => th.Accent
-        };
-        FillRoundedRect(g, th.CardBg, x, y, w, cardH, 11f * s);
-        DrawRoundedRect(g, borderCol, 1.2f * s, x, y, w, cardH, 11f * s);
-
-        string badgeTxt = st.IsModelLoaded ? "已加载" : (assets.HasRuntime && assets.HasModel ? "已就绪" : "未安装");
-        uint badgeBg = st.IsModelLoaded
-            ? Argb(255, 16, 185, 129)
-            : (assets.HasRuntime && assets.HasModel ? Argb(255, 124, 58, 237) : Argb(255, 71, 85, 105));
-        FillRoundedRect(g, badgeBg, x + 14f * s, y + 14f * s, 56f * s, 24f * s, 6f * s);
-        DrawText(g, badgeTxt, fSub, Argb(255, 255, 255, 255), new RectF(x + 14f * s, y + 14f * s, 56f * s, 24f * s), StringAlignmentCenter, StringAlignmentCenter);
-
-        string headline = _host.IsDownloadingAi
-            ? (_host.AiDownloadStatusText ?? $"正在下载 ({_host.AiDownloadPercent}%)...")
-            : (st.Status == AiRuntimeStatus.Error && !string.IsNullOrEmpty(st.LastError) ? st.LastError : st.StatusText);
-        DrawText(g, headline, fBold, th.TextPrimary, new RectF(x + 80f * s, y + 13f * s, w - 94f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
-
-        string rtInfo = assets.HasRuntime ? "llama.dll ✓" : "llama.dll 未装";
-        string modelInfo = assets.HasModel
-            ? $"{Path.GetFileName(assets.ModelPath)} ({assets.ModelSizeBytes / (1024.0 * 1024.0):F0} MB)"
-            : "模型未下载 (推荐 Qwen2.5-0.5B Q4_K_M)";
-        string statLine = $"{rtInfo}  ·  {modelInfo}  ·  重排 {st.RerankCount} 次 / 续写 {st.GhostAcceptedCount} 次";
-        DrawText(g, statLine, fSub, th.TextMuted, new RectF(x + 14f * s, y + 44f * s, w - 28f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-
-        if (_host.IsDownloadingAi)
-        {
-            float barY = y + cardH - 6f * s;
-            float barW = (w - 28f * s) * Math.Clamp(_host.AiDownloadPercent, 0, 100) / 100f;
-            FillRoundedRect(g, th.ToggleOffTrack, x + 14f * s, barY, w - 28f * s, 4f * s, 2f * s);
-            if (barW > 2f)
-                FillRoundedRect(g, Argb(255, 139, 92, 246), x + 14f * s, barY, barW, 4f * s, 2f * s);
+            string pair = pairs[i];
+            bool active = _host.IsFuzzyPairActive(pair);
+            bool manual = cfg.FuzzyOverrides.ContainsKey(pair);
+            string status = manual ? (cfg.FuzzyOverrides[pair] ? "手动开启" : "手动关闭")
+                : _host.GetFuzzyCount(pair) >= 3 ? "自动开启" : "自动学习";
+            var chip = new RectF(x + i * (chipWidth + chipGap), y, chipWidth, 42f * s);
+            FillRoundedRect(g, active ? th.Accent : th.CardBg, chip.X, chip.Y, chip.Width, chip.Height, 9f * s);
+            DrawRoundedRect(g, active ? th.AccentBorder : th.CardBorder, 1f * s, chip.X, chip.Y, chip.Width, chip.Height, 9f * s);
+            uint heading = !cfg.AdaptiveFuzzyEnabled ? th.TextDisabled : active ? th.AccentText : th.TextPrimary;
+            uint caption = !cfg.AdaptiveFuzzyEnabled ? th.TextDisabled : active ? th.AccentText : th.TextMuted;
+            DrawText(g, pair, fNorm, heading, new RectF(chip.X, chip.Y + 3f * s, chip.Width, 18f * s), StringAlignmentCenter, StringAlignmentCenter);
+            DrawText(g, status, fSub, caption, new RectF(chip.X, chip.Y + 20f * s, chip.Width, 17f * s), StringAlignmentCenter, StringAlignmentCenter);
+            if (cfg.AdaptiveFuzzyEnabled)
+                _hits.Add(new SettingsHit(chip, SettingsAction.ToggleFuzzyPair, i));
         }
 
-        y += cardH + 12f * s;
+        y += 56f * s;
+        DrawActionButton(g, x, y, 170f * s, 34f * s, s, th, "管理常用整句", true, SettingsAction.ManageSentences, fBold);
+        DrawActionButton(g, x + 180f * s, y, 150f * s, 34f * s, s, th, "一键清空误记", false, SettingsAction.ClearHabits, fNorm);
+    }
 
-        // Feature switches
-        y = DrawToggleRow(g, x, y, w, s, th, "启用本地 AI 预测引擎", "传统引擎保持 1ms 出字，本地小模型按需提供语境智能联想", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
-        float subX = x + 12f * s;
-        float subW = w - 12f * s;
-        y = DrawToggleRow(g, subX, y, subW, s, th, "AI 语境智能联想（推荐 · 约 30-50ms）", "上屏后结合前 60 字语境预测 Top-5 下一词，按 1-5 秒选、不打扰", cfg.AiSmartAssociationEnabled, SettingsAction.ToggleAiSmartAssoc, fBold, fSub, enabled: cfg.AiEnabled);
+    private void DrawSentencesOverlay(nint g, int w, int h, float s, SettingsTheme th, nint fSec, nint fNorm, nint fSub)
+    {
+        const int pageSize = 6;
+        _hits.Clear();
+        FillRoundedRect(g, th.ModalBackdrop, 0, 0, w, h, 0);
+        float width = 460f * s, height = 374f * s;
+        float x = (w - width) / 2f, y = (h - height) / 2f;
+        FillRoundedRect(g, th.ModalBg, x, y, width, height, 14f * s);
+        DrawRoundedRect(g, th.AccentBorder, 1.4f * s, x, y, width, height, 14f * s);
+        DrawText(g, "常用整句", fSec, th.TextPrimary, new RectF(x + 18f * s, y + 14f * s, width - 36f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
 
-        // Two compact optional toggles side-by-side: Tab Ghost + Context Rerank
-        float optW = (subW - 10f * s) / 2f;
-        float optH = 38f * s;
-        DrawMiniSwitchChip(g, subX, y, optW, optH, s, th, "Tab 整句续写 (可选)", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fNorm, cfg.AiEnabled);
-        DrawMiniSwitchChip(g, subX + optW + 10f * s, y, optW, optH, s, th, "语境重排 (实验性)", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fNorm, cfg.AiEnabled);
-        y += optH + 10f * s;
+        var sentences = _host.GetLearnedSentences();
+        int pages = Math.Max(1, (sentences.Count + pageSize - 1) / pageSize);
+        _sentencePage = Math.Clamp(_sentencePage, 0, pages - 1);
+        _visibleSentences = sentences.Skip(_sentencePage * pageSize).Take(pageSize).ToArray();
+        if (_visibleSentences.Count == 0)
+            DrawText(g, "还没有记住的整句", fNorm, th.TextMuted, new RectF(x, y + 85f * s, width, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
 
-        y += 4f * s;
-        DrawText(g, "空闲自动卸载", fBold, th.TextSecondary, new RectF(x, y, 92f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
-        float px = x + 98f * s;
-        for (int i = 0; i < IdleUnloadItems.Length; i++)
+        for (int i = 0; i < _visibleSentences.Count; i++)
         {
-            bool cur = cfg.AiIdleUnloadMinutes == IdleUnloadItems[i].Minutes;
-            var r = new RectF(px + i * 74f * s, y, 66f * s, 28f * s);
-            FillRoundedRect(g, cur ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 7f * s);
-            DrawText(g, IdleUnloadItems[i].Label, fNorm, cur ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
-            _hits.Add(new SettingsHit(r, SettingsAction.SetAiIdleUnload, IdleUnloadItems[i].Minutes));
+            var entry = _visibleSentences[i];
+            float rowY = y + (48f + i * 44f) * s;
+            DrawText(g, entry.Text, fNorm, th.TextPrimary, new RectF(x + 18f * s, rowY, width - 110f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, entry.Pinyin, fSub, th.TextMuted, new RectF(x + 18f * s, rowY + 19f * s, width - 110f * s, 17f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawActionButton(g, x + width - 74f * s, rowY + 3f * s, 56f * s, 29f * s, s, th, "删除", false, SettingsAction.DeleteSentence, fSub, i);
         }
 
-        if (st.IsModelLoaded)
-        {
-            var ulRect = new RectF(x + w - 96f * s, y, 96f * s, 28f * s);
-            FillRoundedRect(g, th.CardBg, ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
-            DrawRoundedRect(g, th.CardBorder, 1f * s, ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
-            DrawText(g, "立即释放内存", fSub, th.TextSecondary, ulRect, StringAlignmentCenter, StringAlignmentCenter);
-            _hits.Add(new SettingsHit(ulRect, SettingsAction.UnloadAiModelNow));
-        }
-
-        y += 40f * s;
-        float gap = 10f * s;
-        float bw = (w - gap) / 2f;
-        float bh = 40f * s;
-        string dlLabel = _host.IsDownloadingAi
-            ? $"下载中 ({_host.AiDownloadPercent}%)..."
-            : (assets.HasRuntime && assets.HasModel ? "重新检查 / 补齐 AI 组件" : "一键下载引擎 + Qwen2.5-0.5B");
-        DrawActionButton(g, x, y, bw, bh, s, th, dlLabel, true, SettingsAction.DownloadAiAssets, fBold);
-        DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导入本地 .gguf 模型文件", false, SettingsAction.ImportLocalAiModel, fNorm);
+        float footer = y + height - 48f * s;
+        if (_sentencePage > 0)
+            DrawActionButton(g, x + 18f * s, footer, 62f * s, 32f * s, s, th, "上一页", false, SettingsAction.SentencePage, fSub, -1);
+        if (_sentencePage + 1 < pages)
+            DrawActionButton(g, x + 152f * s, footer, 62f * s, 32f * s, s, th, "下一页", false, SettingsAction.SentencePage, fSub, 1);
+        if (pages > 1)
+            DrawText(g, $"{_sentencePage + 1}/{pages}", fSub, th.TextMuted, new RectF(x + 80f * s, footer, 72f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
+        DrawActionButton(g, x + width - 91f * s, footer, 73f * s, 32f * s, s, th, "完成", true, SettingsAction.CloseSentences, fNorm);
     }
 
     private float DrawToggleRow(nint g, float x, float y, float w, float s, SettingsTheme th, string title, string sub, bool isOn, SettingsAction action, nint fBold, nint fSub, bool enabled = true)
@@ -1089,13 +1081,13 @@ internal sealed unsafe class SettingsWindow : IDisposable
         }
     }
 
-    private void DrawActionButton(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string text, bool primary, SettingsAction action, nint font)
+    private void DrawActionButton(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string text, bool primary, SettingsAction action, nint font, int value = 0)
     {
         var r = new RectF(x, y, w, h);
         FillRoundedRect(g, primary ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 9f * s);
         DrawRoundedRect(g, primary ? th.AccentBorder : th.CardBorder, 1f * s, r.X, r.Y, r.Width, r.Height, 9f * s);
         DrawText(g, text, font, primary ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
-        _hits.Add(new SettingsHit(r, action));
+        _hits.Add(new SettingsHit(r, action, value));
     }
 
     private void ApplySliderAtClientX(SettingsAction slider, RectF rect, float clientX, bool save)
@@ -1239,6 +1231,11 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 if ((int)wParam == VK_ESCAPE)
                 {
                     if (_dialogTitle is not null) DismissDialog();
+                    else if (_manageSentences)
+                    {
+                        _manageSentences = false;
+                        Redraw();
+                    }
                     else Hide();
                     return 0;
                 }
@@ -1293,14 +1290,22 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
             case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
-            case SettingsAction.ToggleAiEnabled: _host.ToggleAiEnabledFromSettings(); break;
-            case SettingsAction.ToggleAiSmartAssoc: _host.ToggleAiSmartAssocFromSettings(); break;
-            case SettingsAction.ToggleAiRerank: _host.ToggleAiRerankFromSettings(); break;
-            case SettingsAction.ToggleAiGhost: _host.ToggleAiGhostFromSettings(); break;
-            case SettingsAction.SetAiIdleUnload: _host.SetAiIdleUnloadMinutesFromSettings(hit.IntVal); break;
-            case SettingsAction.DownloadAiAssets: _host.DownloadAiAssetsFromSettings(); break;
-            case SettingsAction.ImportLocalAiModel: _host.ImportLocalAiModelFromSettings(); break;
-            case SettingsAction.UnloadAiModelNow: _host.UnloadAiModelNowFromSettings(); break;
+            case SettingsAction.ToggleSentenceMemory: _host.ToggleSentenceMemory(); break;
+            case SettingsAction.ToggleAppHabits: _host.ToggleAppHabits(); break;
+            case SettingsAction.ToggleAdaptiveFuzzy: _host.ToggleAdaptiveFuzzy(); break;
+            case SettingsAction.ToggleFuzzyPair: _host.ToggleFuzzyPair(hit.IntVal); break;
+            case SettingsAction.ManageSentences:
+                _sentencePage = 0;
+                _manageSentences = true;
+                break;
+            case SettingsAction.SentencePage: _sentencePage += hit.IntVal; break;
+            case SettingsAction.DeleteSentence: _host.ForgetLearnedSentence(_visibleSentences[hit.IntVal]); break;
+            case SettingsAction.CloseSentences: _manageSentences = false; break;
+            case SettingsAction.ClearHabits:
+                ShowModalDialog("清空智能习惯记录",
+                    "将清空常用整句、分应用词频和模糊音学习记录及手动设置。原有个人词库会保留。",
+                    "清空", _host.ClearHabitLearning, "取消");
+                return;
             case SettingsAction.DialogPrimary:
             {
                 var act = _dialogPrimaryAction;
