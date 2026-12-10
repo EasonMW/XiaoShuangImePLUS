@@ -221,9 +221,9 @@ public sealed class AiPredictionService : IDisposable
         if (!_backend.IsRuntimeAvailable || string.IsNullOrWhiteSpace(ModelPath) || !File.Exists(ModelPath)) return;
 
         string ctxSnapshot = _context.GetSnapshot(60);
-        if (ctxSnapshot.Length < 2) return;
+        if (string.IsNullOrWhiteSpace(ctxSnapshot)) return;
 
-        char lastCh = ctxSnapshot[^1];
+        char lastCh = ctxSnapshot.AsSpan().TrimEnd()[^1];
         if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；') return;
 
         CancellationToken ct;

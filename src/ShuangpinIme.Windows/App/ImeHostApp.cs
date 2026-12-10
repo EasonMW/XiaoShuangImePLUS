@@ -1771,6 +1771,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
             _aiService.RecordCommittedText(text);
             if (!_engine.HasActiveComposition)
             {
+                _aiService.CancelPendingRequests();
                 TriggerAiAssociationAfterCommit(text);
                 TriggerAiGhostAfterCommit();
             }
@@ -1797,11 +1798,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void TriggerAiForComposition()
     {
-        if (!_config.AiEnabled || !_engine.HasActiveComposition)
-        {
-            _aiService.CancelPendingRequests();
-            return;
-        }
+        _aiService.CancelPendingRequests();
+        if (!_config.AiEnabled || !_engine.HasActiveComposition) return;
 
         // Never pop ghost text mid-composition (prevents distracting candidate bar resizing)
         _engine.DismissGhostText();
@@ -1827,18 +1825,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void TriggerAiAssociationAfterCommit(string lastCommitted)
     {
-        if (!_config.AiEnabled || !_config.AiSmartAssociationEnabled) return;
-        string expectedCtx = _aiService.CurrentContext;
-        if (expectedCtx.Length < 2) return;
-        char lastCh = expectedCtx[^1];
-        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；') return;
-
         _aiService.RequestSmartAssociation(Math.Clamp(_config.PageSize, 5, 9), (ctxSnap, words) =>
         {
             PostToUi(() =>
             {
                 if (!_engine.HasActiveComposition &&
-                    string.Equals(_aiService.CurrentContext, expectedCtx, StringComparison.Ordinal) &&
+                    string.Equals(_aiService.CurrentContext, ctxSnap, StringComparison.Ordinal) &&
                     _engine.TryApplyAiAssociations(lastCommitted, words))
                 {
                     RefreshCandidateWindow();

@@ -506,6 +506,13 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
         Assert(!aiEng.TryApplyAiAssociations("非常流畅", ["非常流畅", "流畅", "非常", "非常流畅啊"]),
             "AI 联想自动过滤与刚输入词相同、重复前缀或子串的无效词");
 
+        aiSvc.ResetContext();
+        aiSvc.RecordCommittedText("我");
+        using var singleCharAssocDone = new ManualResetEventSlim(false);
+        string? assocContext = null;
+        aiSvc.RequestSmartAssociation(5, (context, _) => { assocContext = context; singleCharAssocDone.Set(); });
+        Assert(singleCharAssocDone.Wait(3000) && assocContext == "我", "首个汉字上屏后即可请求 AI 联想");
+
         using var assocLexicon = new LexiconStore();
         assocLexicon.RecordCommit("數據", "", "数据", boostWeight: 100);
         assocLexicon.RecordCommit("分析", "", "数据");

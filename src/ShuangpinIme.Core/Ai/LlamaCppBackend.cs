@@ -316,7 +316,6 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
     {
         if (topK <= 0 || string.IsNullOrWhiteSpace(context)) return null;
         string trimmed = context.TrimEnd();
-        if (trimmed.Length < 2) return null;
 
         char lastCh = trimmed[^1];
         if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；')
@@ -401,12 +400,15 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
             var singleChar = new List<string>(topK);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             Span<byte> pieceBuf = stackalloc byte[64];
+            string tail = trimmed.Length > 6 ? trimmed[^6..] : trimmed;
+            const double minProbability = 0.008;
+            const double fallbackProbability = 0.004;
 
             foreach (var (tokId, logitVal) in ranked)
             {
-                // Strict probability floor: never pad association bar with low-probability tail garbage (e.g. prob < 0.8%)
                 double prob = Math.Exp(logitVal - maxLogit) / sumExp;
-                if (prob < 0.008) break;
+                bool isFallback = prob < minProbability;
+                if (prob < fallbackProbability || (isFallback && (multiChar.Count > 0 || singleChar.Count > 0))) break;
 
                 if (_native.VocabIsEog(_vocab, tokId) != 0) continue;
 
@@ -418,18 +420,21 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
 
                 string piece = Encoding.UTF8.GetString(pieceBuf[..nBytes]).Trim();
                 if (!IsCleanChineseAssociationWord(piece)) continue;
+                if (piece.Length == 1 && IsWeakSingleChar(piece[0])) continue;
                 if (trimmed.EndsWith(piece, StringComparison.Ordinal)) continue;
                 // Avoid echoing a word that already appeared at the very tail of the context
-                string tail = trimmed.Length > 6 ? trimmed[^6..] : trimmed;
                 if (piece.Length >= 2 && tail.Contains(piece, StringComparison.Ordinal)) continue;
                 if (!seen.Add(piece)) continue;
+
+                // Show at most one lower-confidence word when the ordinary cutoff yielded none.
+                if (isFallback) return [piece];
 
                 if (piece.Length >= 2)
                 {
                     multiChar.Add(piece);
                     if (multiChar.Count >= topK) break;
                 }
-                else if (singleChar.Count < topK && !IsWeakSingleChar(piece[0]))
+                else if (singleChar.Count < topK)
                 {
                     singleChar.Add(piece);
                 }
