@@ -1,6 +1,6 @@
 ; 小双输入法 Windows 安装包脚本 (Inno Setup 7)
 #define MyAppName "小双输入法 PLUS"
-#define MyAppVersion "2.3.2"
+#define MyAppVersion "2.3.3"
 #define MyAppPublisher "小双输入法"
 #define MyAppExeName "XiaoShuangIme.exe"
 

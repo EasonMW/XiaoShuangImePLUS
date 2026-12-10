@@ -387,18 +387,27 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
                 }
             }
 
-            // Sort pool descending by logit
+            // Sort pool descending by logit and compute exact softmax normalizer over full vocab
             var ranked = new List<(int Id, float Val)>(filled);
             for (int i = 0; i < filled; i++) ranked.Add((topIds[i], topVals[i]));
             ranked.Sort((a, b) => b.Val.CompareTo(a.Val));
+
+            float maxLogit = ranked.Count > 0 ? ranked[0].Val : 0f;
+            double sumExp = 0.0;
+            for (int i = 0; i < logits.Length; i++)
+                sumExp += Math.Exp(logits[i] - maxLogit);
 
             var multiChar = new List<string>(topK);
             var singleChar = new List<string>(topK);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             Span<byte> pieceBuf = stackalloc byte[64];
 
-            foreach (var (tokId, _) in ranked)
+            foreach (var (tokId, logitVal) in ranked)
             {
+                // Strict probability floor: never pad association bar with low-probability tail garbage (e.g. prob < 0.8%)
+                double prob = Math.Exp(logitVal - maxLogit) / sumExp;
+                if (prob < 0.008) break;
+
                 if (_native.VocabIsEog(_vocab, tokId) != 0) continue;
 
                 int nBytes;

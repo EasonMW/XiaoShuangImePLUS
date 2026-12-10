@@ -505,6 +505,34 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
             "AI 语境联想无缝融合进联想候选栏");
         Assert(!aiEng.TryApplyAiAssociations("非常流畅", ["非常流畅", "流畅", "非常", "非常流畅啊"]),
             "AI 联想自动过滤与刚输入词相同、重复前缀或子串的无效词");
+
+        using var assocLexicon = new LexiconStore();
+        assocLexicon.RecordCommit("數據", "", "数据", boostWeight: 100);
+        assocLexicon.RecordCommit("分析", "", "数据");
+        var traditionalEng = new ImeEngine(assocLexicon, xiaohe)
+        {
+            InputMode = InputMode.QuanpinOnly,
+            TraditionalChinese = true,
+            TraditionalConverter = text => text.Replace("数据", "數據").Replace("报告", "報告")
+        };
+        foreach (char ch in "shuju") traditionalEng.ProcessChar(ch);
+        string? traditionalCommit = traditionalEng.SelectCandidate(0);
+        var lexiconWords = traditionalEng.GetViewState().Candidates.Select(c => c.Text).ToArray();
+        Assert(traditionalCommit == "數據" &&
+            lexiconWords.Contains("分析") && !lexiconWords.Contains("數據"),
+            "词库联想按实际繁体输出过滤与已上屏词相同的候选",
+            $"committed='{traditionalCommit}', candidates={string.Join(" | ", lexiconWords)}");
+        Assert(!traditionalEng.TryApplyAiAssociations("數據", [" 数据 ", "數據", "分析"]) &&
+            traditionalEng.GetViewState().PreeditDisplay == "联想",
+            "AI 联想过滤无效结果后保留原词库联想");
+        bool applied = traditionalEng.TryApplyAiAssociations("數據", ["数据", "數據", "报告", "報告", "分析"]);
+        var mergedWords = traditionalEng.GetViewState().Candidates.Select(c => c.Text).ToArray();
+        Assert(applied &&
+            traditionalEng.GetViewState().PreeditDisplay == "AI 联想" &&
+            mergedWords.Contains("分析") && mergedWords.Contains("報告") && !mergedWords.Contains("數據") &&
+            mergedWords.Distinct().Count() == mergedWords.Length,
+            "繁体 AI 联想接受实际已上屏词，并按显示文字去重",
+            $"applied={applied}, candidates={string.Join(" | ", mergedWords)}");
     }
     finally
     {

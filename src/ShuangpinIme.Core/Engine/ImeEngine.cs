@@ -163,6 +163,7 @@ public sealed class ImeEngine
 
         var chosen = _allCandidates[globalIdx];
         string committed = chosen.Text;
+        string committedOutput = ApplyOutputTransform(committed);
 
         // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
         int boost = globalIdx > 0 ? 3 : 1;
@@ -188,7 +189,7 @@ public sealed class ImeEngine
                 Lexicon.RecordCommit(_pendingPhraseText, _pendingPhrasePinyin, null, boostWeight: 3);
             }
             Clear();
-            TriggerAssociation(committed);
+            TriggerAssociation(committed, committedOutput);
         }
         else
         {
@@ -199,7 +200,7 @@ public sealed class ImeEngine
             RebuildCandidates();
         }
 
-        return ApplyOutputTransform(committed);
+        return committedOutput;
     }
 
     private string ApplyOutputTransform(string text)
@@ -209,10 +210,15 @@ public sealed class ImeEngine
         return text;
     }
 
-    private void TriggerAssociation(string committedWord)
+    private void TriggerAssociation(string committedWord, string committedOutput)
     {
+        var used = new HashSet<string>(StringComparer.Ordinal);
         var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2, _prev2CommittedWord)
-            .Where(x => !IsRedundantAssociation(committedWord, x.Word))
+            .Where(x =>
+            {
+                string output = ApplyOutputTransform(x.Word);
+                return !IsRedundantAssociation(committedOutput, output) && used.Add(output);
+            })
             .ToList();
         if (nextWords.Count == 0) return;
 
@@ -225,7 +231,7 @@ public sealed class ImeEngine
             ConsumedLength = 0
         }).ToList();
         _isAssociationMode = true;
-        _preeditDisplay = $"联想：{committedWord} →";
+        _preeditDisplay = "联想";
         _pageIndex = 0;
         _highlightIndex = 0;
     }
@@ -290,8 +296,10 @@ public sealed class ImeEngine
 
     public bool TryApplyAiAssociations(string expectedLastCommitted, IReadOnlyList<string> aiWords)
     {
-        if (HasActiveComposition || aiWords.Count == 0) return false;
-        if (!string.Equals(_lastCommittedWord, expectedLastCommitted, StringComparison.Ordinal)) return false;
+        if (HasActiveComposition || aiWords.Count == 0 || _lastCommittedWord is not { } lastCommitted) return false;
+        string committedOutput = ApplyOutputTransform(lastCommitted);
+        if (!string.Equals(committedOutput, expectedLastCommitted, StringComparison.Ordinal) &&
+            !string.Equals(lastCommitted, expectedLastCommitted, StringComparison.Ordinal)) return false;
 
         var used = new HashSet<string>(StringComparer.Ordinal);
         var merged = new List<CandidateItem>(PageSize * 2);
@@ -302,7 +310,8 @@ public sealed class ImeEngine
             foreach (var existing in _allCandidates)
             {
                 if (existing.SourceTag == "AI联想") continue;
-                if (used.Add(existing.Text))
+                string output = ApplyOutputTransform(existing.Text);
+                if (!IsRedundantAssociation(committedOutput, output) && used.Add(output))
                 {
                     merged.Add(existing);
                     if (merged.Count >= 2) break;
@@ -310,10 +319,14 @@ public sealed class ImeEngine
             }
         }
 
+        int lexiconCount = merged.Count;
         double score = 900.0;
-        foreach (var word in aiWords)
+        foreach (var aiWord in aiWords)
         {
-            if (string.IsNullOrWhiteSpace(word) || IsRedundantAssociation(expectedLastCommitted, word) || !used.Add(word))
+            if (string.IsNullOrWhiteSpace(aiWord)) continue;
+            string word = aiWord.Trim();
+            string output = ApplyOutputTransform(word);
+            if (IsRedundantAssociation(committedOutput, output) || !used.Add(output))
                 continue;
             merged.Add(new CandidateItem
             {
@@ -327,11 +340,11 @@ public sealed class ImeEngine
             if (merged.Count >= PageSize * 2) break;
         }
 
-        if (merged.Count == 0) return false;
+        if (merged.Count == lexiconCount) return false;
 
         _allCandidates = merged;
         _isAssociationMode = true;
-        _preeditDisplay = $"AI 联想：{expectedLastCommitted} →";
+        _preeditDisplay = "AI 联想";
         _pageIndex = 0;
         _highlightIndex = 0;
         return true;
