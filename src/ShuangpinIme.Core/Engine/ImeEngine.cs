@@ -15,6 +15,7 @@ public sealed class ImeEngine
     public Func<string, string>? TraditionalConverter { get; set; }
 
     private string _rawInput = "";
+    private string? _prev2CommittedWord;
     private string? _lastCommittedWord;
     private string _pendingPhraseText = "";
     private string _pendingPhrasePinyin = "";
@@ -55,6 +56,7 @@ public sealed class ImeEngine
     public void ResetInputContext()
     {
         Clear();
+        _prev2CommittedWord = null;
         _lastCommittedWord = null;
     }
 
@@ -153,7 +155,8 @@ public sealed class ImeEngine
 
         // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
         int boost = globalIdx > 0 ? 3 : 1;
-        Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost);
+        Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost, _prev2CommittedWord);
+        _prev2CommittedWord = _lastCommittedWord;
         _lastCommittedWord = committed;
 
         if (!_isAssociationMode && !string.IsNullOrWhiteSpace(chosen.PinyinDisplay))
@@ -196,7 +199,7 @@ public sealed class ImeEngine
 
     private void TriggerAssociation(string committedWord)
     {
-        var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2);
+        var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2, _prev2CommittedWord);
         if (nextWords.Count == 0) return;
 
         _allCandidates = nextWords.Select(x => new CandidateItem
@@ -608,7 +611,7 @@ public sealed class ImeEngine
             {
                 double s = Lexicon.GetEffectiveScore(e, fullKey) + modeBonus + 40.0 + seg.Syllables.Length * 6.0;
                 if (_lastCommittedWord is not null)
-                    s += Lexicon.GetBigramBonus(_lastCommittedWord, e.Text);
+                    s += Lexicon.GetNgramBonus(_prev2CommittedWord, _lastCommittedWord, e.Text);
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -751,13 +754,13 @@ public sealed class ImeEngine
     private List<(string Text, double Score)> DecodeViterbiTopK(string[] syllables, int topK = 3)
     {
         int n = syllables.Length;
-        const int beamWidth = 6;
+        const int beamWidth = 8;
         // Word insertion penalty: strongly prefers fewer, longer coherent words/idioms (e.g. "我 + 听天由命" over "我听 + 天 + 又名")
         const double wordInsertionPenalty = 26.0;
 
-        var dp = new List<(string Text, string LastWord, double Score)>[n + 1];
+        var dp = new List<(string Text, string Prev2Word, string LastWord, double Score)>[n + 1];
         for (int i = 0; i <= n; i++) dp[i] = [];
-        dp[0].Add(("", _lastCommittedWord ?? "", 0.0));
+        dp[0].Add(("", _prev2CommittedWord ?? "", _lastCommittedWord ?? "", 0.0));
 
         for (int i = 0; i < n; i++)
         {
@@ -879,9 +882,9 @@ public sealed class ImeEngine
                         double baseScore = Lexicon.GetEffectiveScore(m, key);
                         double step = baseScore * span + spanCohesionBonus - wordInsertionPenalty - partialPenalty;
                         if (!string.IsNullOrEmpty(cur.LastWord))
-                            step += Lexicon.GetBigramBonus(cur.LastWord, m.Text);
+                            step += Lexicon.GetNgramBonus(cur.Prev2Word, cur.LastWord, m.Text);
 
-                        dp[i + span].Add((cur.Text + m.Text, m.Text, cur.Score + step));
+                        dp[i + span].Add((cur.Text + m.Text, cur.LastWord, m.Text, cur.Score + step));
                     }
                 }
             }

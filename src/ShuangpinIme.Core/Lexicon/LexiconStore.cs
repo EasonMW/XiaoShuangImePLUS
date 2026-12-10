@@ -43,6 +43,8 @@ public sealed class LexiconStore : IDisposable
     public int WubiEntries => _memWubiEntries + (_mmapLexicon?.WubiEntryCount ?? 0);
     public int LoadedExternalFiles { get; private set; }
     public int UserLearnedCount => _userEntries.Count;
+    public int NgramTotalCount => NgramModel.BuiltinCount + NgramModel.ExternalTotalCount + NgramModel.UserNgramCount;
+    public NgramLanguageModel NgramModel { get; } = new();
     public int UnsavedLearningOps { get; private set; }
 
     public LexiconStore()
@@ -349,17 +351,23 @@ public sealed class LexiconStore : IDisposable
         return score;
     }
 
-    public double GetBigramBonus(string prevWord, string nextWord)
+    public double GetBigramBonus(string prevWord, string nextWord) =>
+        GetNgramBonus(null, prevWord, nextWord);
+
+    public double GetNgramBonus(string? prev2Word, string? prevWord, string nextWord)
     {
-        double bonus = 0;
+        if (string.IsNullOrEmpty(prevWord) || string.IsNullOrEmpty(nextWord))
+            return 0;
+
+        double bonus = NgramModel.GetTransitionBonus(prev2Word, prevWord, nextWord);
         if (_bigrams.TryGetValue(prevWord, out var map) && map.TryGetValue(nextWord, out var w))
-            bonus += Math.Log10(w + 10.0) * 6.0;
+            bonus = Math.Max(bonus, Math.Log10(w + 10.0) * 6.0);
         if (_userBigrams.TryGetValue(prevWord, out var uMap) && uMap.TryGetValue(nextWord, out var uw))
-            bonus += Math.Log2(uw + 1.0) * 10.0;
+            bonus = Math.Max(bonus, 14.0 + Math.Log2(uw + 1.0) * 11.0);
         return bonus;
     }
 
-    public List<(string Word, double Score)> GetNextWordAssociations(string prevWord, int maxCount = 9)
+    public List<(string Word, double Score)> GetNextWordAssociations(string prevWord, int maxCount = 9, string? prev2Word = null)
     {
         var scores = new Dictionary<string, double>(StringComparer.Ordinal);
         if (_bigrams.TryGetValue(prevWord, out var map))
@@ -372,6 +380,11 @@ public sealed class LexiconStore : IDisposable
             foreach (var kv in uMap)
                 scores[kv.Key] = (scores.TryGetValue(kv.Key, out var cur) ? cur : 0) + Math.Log2(kv.Value + 1.0) * 18.0 + 15.0;
         }
+        foreach (var (w, s) in NgramModel.GetNextWordSuggestions(prev2Word, prevWord, maxCount * 2))
+        {
+            if (!scores.TryGetValue(w, out double cur) || s > cur)
+                scores[w] = s;
+        }
 
         return scores
             .OrderByDescending(kv => kv.Value)
@@ -380,7 +393,7 @@ public sealed class LexiconStore : IDisposable
             .ToList();
     }
 
-    public void RecordCommit(string word, string pinyinKey, string? prevWord, int boostWeight = 1)
+    public void RecordCommit(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null)
     {
         if (string.IsNullOrWhiteSpace(word)) return;
 
@@ -401,12 +414,14 @@ public sealed class LexiconStore : IDisposable
 
         if (!string.IsNullOrWhiteSpace(prevWord) && prevWord != word)
         {
+            int w = Math.Max(1, boostWeight);
             if (!_userBigrams.TryGetValue(prevWord, out var inner))
             {
                 inner = new Dictionary<string, int>(StringComparer.Ordinal);
                 _userBigrams[prevWord] = inner;
             }
-            inner[word] = inner.TryGetValue(word, out var c) ? c + Math.Max(1, boostWeight) : Math.Max(1, boostWeight);
+            inner[word] = inner.TryGetValue(word, out var c) ? c + w : w;
+            NgramModel.RecordUserTransition(prev2Word, prevWord, word, w);
             UnsavedLearningOps++;
         }
     }
@@ -430,6 +445,8 @@ public sealed class LexiconStore : IDisposable
 
             foreach (var kv in file.Bigrams)
                 _userBigrams[kv.Key] = new Dictionary<string, int>(kv.Value, StringComparer.Ordinal);
+
+            NgramModel.LoadUserTransitions(_userBigrams, file.Trigrams);
         }
         catch { }
     }
@@ -441,7 +458,8 @@ public sealed class LexiconStore : IDisposable
             var file = new UserDictFile
             {
                 Entries = _userEntries.Values.ToList(),
-                Bigrams = _userBigrams
+                Bigrams = _userBigrams,
+                Trigrams = NgramModel.ExportUserTrigrams()
             };
             File.WriteAllText(userDictPath, JsonSerializer.Serialize(file, CoreJsonContext.Default.UserDictFile));
             UnsavedLearningOps = 0;
@@ -465,6 +483,10 @@ public sealed class LexiconStore : IDisposable
     private int LoadDirectoryCore(string dictsDirectory)
     {
         if (!Directory.Exists(dictsDirectory)) return 0;
+
+        string ngramBin = Path.Combine(dictsDirectory, "ngram.bin");
+        if (File.Exists(ngramBin))
+            NgramModel.LoadExternalBinary(ngramBin);
 
         var sourceFiles = Directory.EnumerateFiles(dictsDirectory)
             .Where(f =>
@@ -795,5 +817,6 @@ public sealed class LexiconStore : IDisposable
             _mmapLexicon?.Dispose();
             _mmapLexicon = null;
         }
+        NgramModel.Dispose();
     }
 }

@@ -170,6 +170,9 @@ public sealed class UserDictFile
 
     [JsonPropertyName("bigrams")]
     public Dictionary<string, Dictionary<string, int>> Bigrams { get; set; } = new(StringComparer.Ordinal);
+
+    [JsonPropertyName("trigrams")]
+    public Dictionary<string, Dictionary<string, int>> Trigrams { get; set; } = new(StringComparer.Ordinal);
 }
 
 public sealed class AppConfig

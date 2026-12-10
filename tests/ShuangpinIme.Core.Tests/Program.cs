@@ -527,6 +527,49 @@ Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
     parsedCfg.HudAccentColor == "#DB2777",
     "自定义主题、颜色与缩放配置完整持久化");
 
+// 15. 离线中文 N-gram 语法模型 (mmap 二进制编译 + 2-gram/3-gram Viterbi 解码 + 个人 3-gram 持久化)
+{
+    string tmpNgDir = Path.Combine(Path.GetTempPath(), $"xs-ngram-test-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tmpNgDir);
+    try
+    {
+        string arpaPath = Path.Combine(tmpNgDir, "sample.arpa");
+        string binPath = Path.Combine(tmpNgDir, "ngram.bin");
+        File.WriteAllText(arpaPath,
+            "\\data\\\nngram 2=2\nngram 3=1\n\n\\2-grams:\n-0.8\t深度学习 模型\n-1.2\t合同 格式\n\n\\3-grams:\n-0.5\t写 一段 代码\n\n\\end\\\n",
+            System.Text.Encoding.UTF8);
+
+        using var ngModel = new NgramLanguageModel();
+        var (biCnt, triCnt) = ngModel.ImportAndCompile(arpaPath, binPath);
+        Assert(biCnt == 2 && triCnt == 1 && ngModel.ExternalBigramCount == 2 && ngModel.ExternalTrigramCount == 1,
+            "ARPA 语法模型编译为零 GC mmap 二进制缓存 (XSNG v1)", $"bi={biCnt}, tri={triCnt}");
+
+        double triScore = ngModel.GetTransitionBonus("写", "一段", "代码");
+        double biScore = ngModel.GetTransitionBonus(null, "合同", "格式");
+        Assert(triScore > biScore && biScore > 15.0,
+            "3-gram 条件概率高于 2-gram 且毫秒级精确召回", $"tri={triScore:F2}, bi={biScore:F2}");
+
+        ngModel.RecordUserTransition("晚上", "一起", "吃火锅", 3);
+        double userTri = ngModel.GetTransitionBonus("晚上", "一起", "吃火锅");
+        Assert(userTri > 30.0, "个人 3-gram 聊天习惯自学习权重生效", $"userTri={userTri:F2}");
+
+        // Verify N-gram + LexiconStore user dict 3-gram round-trip
+        string uDictFile = Path.Combine(tmpNgDir, "user_dict.json");
+        using var ls1 = new LexiconStore();
+        ls1.RecordCommit("吃火锅", "chi huo guo", "一起", 2, "晚上");
+        ls1.SaveUserDict(uDictFile);
+        using var ls2 = new LexiconStore();
+        ls2.LoadUserDict(uDictFile);
+        Assert(ls2.GetNgramBonus("晚上", "一起", "吃火锅") > 25.0 &&
+            ls2.GetNextWordAssociations("一起", 5, "晚上").Any(x => x.Word == "吃火锅"),
+            "个人 3-gram 习惯持久化并在下次启动后立即用于解码与联想");
+    }
+    finally
+    {
+        try { Directory.Delete(tmpNgDir, recursive: true); } catch { }
+    }
+}
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

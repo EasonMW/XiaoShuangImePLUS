@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "releaseDate": "2026-12-10",
-  "notes": "小双输入法 PLUS 2.2：推出「AI 语境智能联想」（30-50ms 单步前向推理，结合前 60 字上下文实时推荐 Top-5 下一词，无缝融入 1-5 联想栏，按数字秒选、继续打字零打扰）；默认关闭 Tab 整句续写与实验性重排，保留可选开关。"
+  "notes": "小双输入法 PLUS 2.3：新增离线中文 N-gram（2-gram/3-gram）零 GC 堆 mmap 语法模型（XSNG v1），全面升级二阶 Markov Viterbi 整句解码与个人 3-gram 习惯持久化，支持在设置中心导入 KenLM .arpa / .txt / .tsv / .bin 语法模型，并与 AI 语境智能联想无缝协同。"
 }

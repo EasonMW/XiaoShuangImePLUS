@@ -120,6 +120,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public int PinyinWordCount => _lexicon.TotalEntries;
     public int WubiWordCount => _lexicon.WubiEntries;
     public int UserLearnedCount => _lexicon.UserLearnedCount;
+    public int NgramTotalCount => _lexicon.NgramTotalCount;
     public bool IsUpdatingDict => _isUpdatingDict;
     public bool IsCheckingUpdate => _isCheckingUpdate;
     public bool IsDownloadingAi => _isDownloadingAi;
@@ -933,6 +934,36 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     Directory.Delete(stagingDir);
                 }
             }
+        }, onlineUpdate: false, silent: false);
+    }
+
+    private void ShowImportNgramDialog()
+    {
+        string filter = "N-gram 语法模型 (*.arpa;*.txt;*.tsv;*.bin)\0*.arpa;*.txt;*.tsv;*.bin\0KenLM ARPA 模型 (*.arpa)\0*.arpa\0二进制语法缓存 (*.bin)\0*.bin\0所有文件 (*.*)\0*.*\0\0";
+        string? filePath = ShowOpenDialog("导入离线中文 N-gram 语法模型", filter, _dictsDir);
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+
+        RunDictionaryWork(ct =>
+        {
+            string targetBin = Path.Combine(_dictsDir, "ngram.bin");
+            if (filePath.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Path.GetFullPath(filePath).Equals(Path.GetFullPath(targetBin), StringComparison.OrdinalIgnoreCase))
+                    File.Copy(filePath, targetBin, overwrite: true);
+
+                if (!_lexicon.NgramModel.LoadExternalBinary(targetBin))
+                    return new DictUpdateResult(false, 0, "无效的 XSNG 二进制语法模型文件。");
+
+                return new DictUpdateResult(true, 1,
+                    $"已加载离线 N-gram 语法模型。\n2-gram：{_lexicon.NgramModel.ExternalBigramCount:N0} 条 · 3-gram：{_lexicon.NgramModel.ExternalTrigramCount:N0} 条");
+            }
+
+            var (bi, tri) = _lexicon.NgramModel.ImportAndCompile(filePath, targetBin);
+            if (bi == 0 && tri == 0)
+                return new DictUpdateResult(false, 0, "未解析到有效的 2-gram 或 3-gram 语法条目，请检查 ARPA / TSV 格式。");
+
+            return new DictUpdateResult(true, 1,
+                $"已编译并启用离线 N-gram 语法模型（mmap 零堆内存加载）。\n2-gram：{bi:N0} 条 · 3-gram：{tri:N0} 条");
         }, onlineUpdate: false, silent: false);
     }
 
@@ -2056,6 +2087,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     }
     public void TriggerDictUpdateFromSettings() => TriggerDictUpdate(silent: false);
     public void ShowImportDictFromSettings() => ShowImportDictDialog();
+    public void ShowImportNgramFromSettings() => ShowImportNgramDialog();
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
     public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
     public TypingScoreSummary GetTypingScore() => _stats.GetSummary();

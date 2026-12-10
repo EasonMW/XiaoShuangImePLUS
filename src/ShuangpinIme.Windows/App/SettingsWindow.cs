@@ -40,6 +40,7 @@ internal enum SettingsAction
     ToggleAutoUpdate,
     UpdateDictNow,
     ImportDict,
+    ImportNgram,
     ImportRule,
     ExportRule,
     ToggleAutoStart,
@@ -836,25 +837,28 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawText(g, "词库状态概览", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 34f * s;
 
-        float gap = 12f * s;
-        float mw = (w - gap * 2) / 3f;
-        float mh = 76f * s;
+        float gap = 10f * s;
+        float mw = (w - gap * 3) / 4f;
+        float mh = 72f * s;
         string wubiStat = _host.WubiWordCount > 0 ? _host.WubiWordCount.ToString("N0") : "按需加载";
-        DrawStatCard(g, x, y, mw, mh, s, th, _host.PinyinWordCount.ToString("N0"), "高频拼音词条", Argb(255, 14, 165, 233), fStat, fSub);
-        DrawStatCard(g, x + mw + gap, y, mw, mh, s, th, wubiStat, "五笔 86 词库", Argb(255, 16, 185, 129), fStat, fSub);
-        DrawStatCard(g, x + (mw + gap) * 2, y, mw, mh, s, th, _host.UserLearnedCount.ToString("N0"), "个人习惯自学", Argb(255, 234, 150, 16), fStat, fSub);
+        DrawStatCard(g, x, y, mw, mh, s, th, _host.PinyinWordCount.ToString("N0"), "高频拼音词条", Argb(255, 14, 165, 233), fBold, fSub);
+        DrawStatCard(g, x + (mw + gap), y, mw, mh, s, th, wubiStat, "五笔 86 词库", Argb(255, 16, 185, 129), fBold, fSub);
+        DrawStatCard(g, x + (mw + gap) * 2, y, mw, mh, s, th, _host.NgramTotalCount.ToString("N0"), "N-gram 语法", Argb(255, 139, 92, 246), fBold, fSub);
+        DrawStatCard(g, x + (mw + gap) * 3, y, mw, mh, s, th, _host.UserLearnedCount.ToString("N0"), "个人习惯自学", Argb(255, 234, 150, 16), fBold, fSub);
 
-        y += mh + 20f * s;
+        y += mh + 16f * s;
         y = DrawToggleRow(g, x, y, w, s, th, $"自动定期更新雾凇词库 (每{_host.Config.AutoUpdateIntervalDays}天)", "后台静默同步最新开源词库，不打扰打字", _host.Config.AutoUpdateDicts, SettingsAction.ToggleAutoUpdate, fBold, fSub);
 
-        y += 14f * s;
-        DrawText(g, "词库与规则管理", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
-        y += 34f * s;
+        y += 10f * s;
+        DrawText(g, "词库、语法模型与规则管理", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 30f * s;
 
         float bw = (w - gap) / 2f;
-        float bh = 42f * s;
+        float bh = 38f * s;
         DrawActionButton(g, x, y, bw, bh, s, th, _host.IsUpdatingDict ? "正在更新中..." : "立即在线更新雾凇词库", true, SettingsAction.UpdateDictNow, fBold);
         DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导入词库 (.scel / .dict.yaml / .txt)", false, SettingsAction.ImportDict, fNorm);
+        y += bh + gap;
+        DrawActionButton(g, x, y, w, bh, s, th, "导入离线 N-gram 语法模型 (.arpa / .txt / .tsv / .bin)", false, SettingsAction.ImportNgram, fBold);
         y += bh + gap;
         DrawActionButton(g, x, y, bw, bh, s, th, "导入自定义双拼规则 (.json)", false, SettingsAction.ImportRule, fNorm);
         DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导出当前双拼规则模板 (.json)", false, SettingsAction.ExportRule, fNorm);
@@ -1275,6 +1279,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleAutoUpdate: _host.ToggleAutoUpdateFromSettings(); break;
             case SettingsAction.UpdateDictNow: _host.TriggerDictUpdateFromSettings(); break;
             case SettingsAction.ImportDict: _host.ShowImportDictFromSettings(); break;
+            case SettingsAction.ImportNgram: _host.ShowImportNgramFromSettings(); break;
             case SettingsAction.ImportRule: _host.ShowImportRuleFromSettings(); break;
             case SettingsAction.ExportRule: _host.ShowExportRuleFromSettings(); break;
             case SettingsAction.ToggleAutoStart: SetAutoStartEnabled(!IsAutoStartEnabled()); break;

@@ -14,6 +14,7 @@ typing_stats.json
 dicts/*.yaml
 dicts/*.scel
 dicts/lexicon.bin
+dicts/ngram.bin
 
 # Installer binaries & local AI models/runtimes
 installer/output/
