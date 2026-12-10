@@ -61,7 +61,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
         return w;
     }
 
-    public void RenderToLayeredWindow(nint hwnd, int x, int y, float s, ImeViewState state, bool showShape)
+    public void RenderToLayeredWindow(nint hwnd, int x, int y, float s, byte globalAlpha, ImeViewState state, bool showShape, CandidateTheme theme)
     {
         var (width, height) = Measure(state, s, showShape);
         if (width <= 0 || height <= 0) return;
@@ -92,7 +92,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x00000000);
-                DrawCandidateBar(g, width, height, s, state, showShape);
+                DrawCandidateBar(g, width, height, s, state, showShape, theme);
             }
             finally
             {
@@ -105,7 +105,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             var blend = new BLENDFUNCTION
             {
                 BlendOp = AC_SRC_OVER,
-                SourceConstantAlpha = 248,
+                SourceConstantAlpha = globalAlpha,
                 AlphaFormat = AC_SRC_ALPHA
             };
             UpdateLayeredWindow(hwnd, screenDc, &ptDst, &size, memDc, &ptSrc, 0, &blend, ULW_ALPHA);
@@ -119,7 +119,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
         }
     }
 
-    private void DrawCandidateBar(nint g, int width, int height, float s, ImeViewState state, bool showShapeSetting)
+    private void DrawCandidateBar(nint g, int width, int height, float s, ImeViewState state, bool showShapeSetting, CandidateTheme theme)
     {
         _candidateHits.Clear();
         _prevPageHit = default;
@@ -139,10 +139,15 @@ internal sealed unsafe class CandidateRenderer : IDisposable
 
         try
         {
-            float m = 2f * s;
-            FillRoundedRect(g, Argb(246, 22, 26, 38), m, m, width - m * 2, height - m * 2, 11f * s);
-            uint borderCol = ghostOnly ? Argb(175, 167, 139, 250) : Argb(150, 96, 155, 245);
-            DrawRoundedRect(g, borderCol, 1.2f * s, m, m, width - m * 2, height - m * 2, 11f * s);
+            float m = 3f * s;
+            float r = theme.CornerRadius * s;
+            // Subtle soft shadow underneath for floating depth
+            FillRoundedRect(g, theme.Shadow, m, m + 1.5f * s, width - m * 2, height - m * 2, r);
+            // Main surface
+            FillRoundedRect(g, theme.Bg, m, m, width - m * 2, height - m * 2 - 1f * s, r);
+            // Crisp inner highlight & accent border
+            DrawRoundedRect(g, theme.InnerHighlight, 1f * s, m + 1f * s, m + 1f * s, width - m * 2 - 2f * s, height - m * 2 - 3f * s, MathF.Max(2f, r - 1f * s));
+            DrawRoundedRect(g, ghostOnly ? Argb(185, 139, 92, 246) : theme.Border, 1.25f * s, m, m, width - m * 2, height - m * 2 - 1f * s, r);
 
             if (ghostOnly)
             {
@@ -154,7 +159,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             float padX = 12f * s;
             float rightControlsW = (state.IsAiReranked ? 182f : 148f) * s;
             var preeditRect = new RectF(padX, 6f * s, width - padX * 2 - rightControlsW, 22f * s);
-            uint preeditColor = state.IsAssociationMode ? Argb(255, 251, 191, 36) : Argb(255, 125, 211, 252);
+            uint preeditColor = state.IsAssociationMode ? theme.PreeditAssoc : theme.Preedit;
             DrawText(g, state.PreeditDisplay, fontPreedit, preeditColor, preeditRect, StringAlignmentNear, StringAlignmentCenter);
 
             int totalPages = Math.Max(1, (state.TotalCandidates + state.PageSize - 1) / state.PageSize);
@@ -186,27 +191,28 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 DrawText(g, "AI", fontShape, Argb(255, 245, 243, 255), aiPill, StringAlignmentCenter, StringAlignmentCenter);
             }
 
-            DrawText(g, modeLabel, fontBadge, Argb(175, 165, 185, 215), modeRect, StringAlignmentFar, StringAlignmentCenter);
+            DrawText(g, modeLabel, fontBadge, theme.ModeBadge, modeRect, StringAlignmentFar, StringAlignmentCenter);
 
-            FillRoundedRect(g, hasPrev ? Argb(170, 52, 64, 92) : Argb(80, 35, 42, 58), prevRect.X, prevRect.Y, prevRect.Width, prevRect.Height, 5f * s);
-            DrawText(g, "◀", fontBadge, hasPrev ? Argb(255, 235, 244, 255) : Argb(100, 148, 163, 184), prevRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, hasPrev ? theme.PageBtnBg : theme.PageBtnDisabledBg, prevRect.X, prevRect.Y, prevRect.Width, prevRect.Height, 5f * s);
+            DrawText(g, "◀", fontBadge, hasPrev ? theme.PageBtnFg : theme.PageBtnDisabledFg, prevRect, StringAlignmentCenter, StringAlignmentCenter);
             if (hasPrev) _prevPageHit = prevRect;
 
-            DrawText(g, $"{state.PageIndex + 1}/{totalPages}", fontBadge, Argb(210, 200, 214, 235), pageRect, StringAlignmentCenter, StringAlignmentCenter);
+            DrawText(g, $"{state.PageIndex + 1}/{totalPages}", fontBadge, theme.PageText, pageRect, StringAlignmentCenter, StringAlignmentCenter);
 
-            FillRoundedRect(g, hasNext ? Argb(170, 52, 64, 92) : Argb(80, 35, 42, 58), nextRect.X, nextRect.Y, nextRect.Width, nextRect.Height, 5f * s);
-            DrawText(g, "▶", fontBadge, hasNext ? Argb(255, 235, 244, 255) : Argb(100, 148, 163, 184), nextRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, hasNext ? theme.PageBtnBg : theme.PageBtnDisabledBg, nextRect.X, nextRect.Y, nextRect.Width, nextRect.Height, 5f * s);
+            DrawText(g, "▶", fontBadge, hasNext ? theme.PageBtnFg : theme.PageBtnDisabledFg, nextRect, StringAlignmentCenter, StringAlignmentCenter);
             if (hasNext) _nextPageHit = nextRect;
 
             // Divider
-            GdipCreatePen1(Argb(55, 148, 163, 184), 1f * s, UnitPixel, out nint pen);
+            GdipCreatePen1(theme.Divider, 1f * s, UnitPixel, out nint pen);
             GdipDrawLine(g, pen, padX, 31f * s, width - padX, 31f * s);
             GdipDeletePen(pen);
 
             // Bottom row: candidates (measured accurately with GDI+)
             float curX = padX;
-            float rowY = 37f * s;
+            float rowY = 36f * s;
             float rowH = 31f * s;
+            float itemR = theme.ItemCornerRadius * s;
 
             for (int i = 0; i < state.Candidates.Count; i++)
             {
@@ -227,21 +233,22 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 var itemRect = new RectF(curX, rowY, itemW, rowH);
                 if (isHl)
                 {
-                    FillRoundedRect(g, Argb(240, 49, 122, 238), itemRect.X, itemRect.Y, itemRect.Width, itemRect.Height, 6f * s);
+                    FillRoundedRect(g, theme.HighlightBg, itemRect.X, itemRect.Y, itemRect.Width, itemRect.Height, itemR);
+                    DrawRoundedRect(g, theme.HighlightBorder, 1f * s, itemRect.X, itemRect.Y, itemRect.Width, itemRect.Height, itemR);
                 }
 
                 var idxRect = new RectF(curX + 5f * s, rowY, idxW, rowH);
-                uint idxColor = isHl ? Argb(240, 210, 235, 255) : Argb(190, 148, 163, 184);
+                uint idxColor = isHl ? theme.HighlightIndex : theme.CandIndex;
                 DrawText(g, $"{i + 1}.", fontIdx, idxColor, idxRect, StringAlignmentNear, StringAlignmentCenter);
 
                 var txtRect = new RectF(curX + 5f * s + idxW - 2f * s, rowY, measuredTextW + 6f * s, rowH);
-                uint txtColor = isHl ? Argb(255, 255, 255, 255) : Argb(255, 235, 242, 255);
+                uint txtColor = isHl ? theme.HighlightText : theme.CandText;
                 DrawText(g, c.Text, useFont, txtColor, txtRect, StringAlignmentNear, StringAlignmentCenter);
 
                 if (showShape)
                 {
                     var shRect = new RectF(curX + 5f * s + idxW + measuredTextW - 1f * s, rowY + 2f * s, shapeW + 4f * s, rowH - 2f * s);
-                    uint shColor = isHl ? Argb(235, 254, 240, 138) : Argb(195, 251, 191, 36);
+                    uint shColor = isHl ? theme.HighlightShape : theme.CandShape;
                     DrawText(g, c.ShapeCode!, fontShape, shColor, shRect, StringAlignmentNear, StringAlignmentCenter);
                 }
 

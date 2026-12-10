@@ -15,7 +15,8 @@ internal enum HudHitKind
     ImportRule,
     ToggleImeChinese,
     ToggleClickThrough,
-    HideWindow
+    HideWindow,
+    ResizeGrip
 }
 
 internal readonly struct HudHitRegion
@@ -76,7 +77,8 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
         bool isChineseMode,
         bool showShapeHints,
         InputMode inputMode,
-        string? liveStatChip)
+        string? liveStatChip,
+        HudTheme theme)
     {
         var (width, height) = GetPixelSize(scale);
         if (width <= 0 || height <= 0) return;
@@ -107,7 +109,7 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x00000000);
-                DrawScene(g, width, height, scale, activeScheme, allSchemes, pressedKeys, clickThrough, liveHighlight, imeEnabled, isChineseMode, showShapeHints, inputMode, liveStatChip);
+                DrawScene(g, width, height, scale, activeScheme, allSchemes, pressedKeys, clickThrough, liveHighlight, imeEnabled, isChineseMode, showShapeHints, inputMode, liveStatChip, theme);
             }
             finally
             {
@@ -140,7 +142,8 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
         IReadOnlyList<ShuangpinScheme> allSchemes,
         IReadOnlySet<string> pressedKeys,
         bool clickThrough, bool liveHighlight,
-        bool imeEnabled, bool isChineseMode, bool showShapeHints, InputMode inputMode, string? liveStatChip)
+        bool imeEnabled, bool isChineseMode, bool showShapeHints, InputMode inputMode, string? liveStatChip,
+        HudTheme theme)
     {
         bool isQuanpinOnly = inputMode == InputMode.QuanpinOnly;
         bool isWubiMode = inputMode is InputMode.Wubi86 or InputMode.WubiAndPinyin;
@@ -159,8 +162,10 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
         try
         {
             float margin = 2f * s;
-            FillRoundedRect(g, Argb(242, 20, 24, 34), margin, margin, width - margin * 2, height - margin * 2, 14f * s);
-            DrawRoundedRect(g, Argb(120, 115, 138, 178), 1.2f * s, margin, margin, width - margin * 2, height - margin * 2, 14f * s);
+            float panelR = theme.CornerRadius * s;
+            FillRoundedRect(g, theme.Bg, margin, margin, width - margin * 2, height - margin * 2, panelR);
+            DrawRoundedRect(g, theme.InnerHighlight, 1f * s, margin + 1f * s, margin + 1f * s, width - margin * 2 - 2f * s, height - margin * 2 - 2f * s, MathF.Max(2f, panelR - 1f * s));
+            DrawRoundedRect(g, theme.Border, 1.25f * s, margin, margin, width - margin * 2, height - margin * 2, panelR);
 
             float padX = 14f * s;
             float headerY = 10f * s;
@@ -177,9 +182,9 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                 float pillW = MathF.Max(42f, label.Length * 13f + 12f) * s;
 
                 var rect = new RectF(curX, headerY, pillW, pillH);
-                uint bg = isActive ? Argb(245, 49, 122, 238) : Argb(150, 44, 51, 68);
-                uint border = isActive ? Argb(230, 120, 185, 255) : Argb(80, 105, 120, 150);
-                uint fg = isActive ? Argb(255, 255, 255, 255) : Argb(220, 195, 208, 230);
+                uint bg = isActive ? theme.PillActiveBg : theme.PillIdleBg;
+                uint border = isActive ? theme.PillActiveBorder : theme.PillIdleBorder;
+                uint fg = isActive ? theme.PillActiveFg : theme.PillIdleFg;
 
                 FillRoundedRect(g, bg, rect.X, rect.Y, rect.Width, rect.Height, 6f * s);
                 DrawRoundedRect(g, border, 1f * s, rect.X, rect.Y, rect.Width, rect.Height, 6f * s);
@@ -191,38 +196,38 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
 
             // "全拼" pill
             var qpRect = new RectF(curX, headerY, 42f * s, pillH);
-            FillRoundedRect(g, isQuanpinOnly ? Argb(245, 14, 165, 233) : Argb(150, 44, 51, 68), qpRect.X, qpRect.Y, qpRect.Width, qpRect.Height, 6f * s);
-            DrawRoundedRect(g, isQuanpinOnly ? Argb(230, 186, 230, 253) : Argb(80, 105, 120, 150), 1f * s, qpRect.X, qpRect.Y, qpRect.Width, qpRect.Height, 6f * s);
-            DrawText(g, "全拼", isQuanpinOnly ? fontPillBold : fontPill, isQuanpinOnly ? Argb(255, 255, 255, 255) : Argb(220, 195, 208, 230), qpRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, isQuanpinOnly ? theme.QuanpinActiveBg : theme.PillIdleBg, qpRect.X, qpRect.Y, qpRect.Width, qpRect.Height, 6f * s);
+            DrawRoundedRect(g, isQuanpinOnly ? theme.QuanpinActiveBorder : theme.PillIdleBorder, 1f * s, qpRect.X, qpRect.Y, qpRect.Width, qpRect.Height, 6f * s);
+            DrawText(g, "全拼", isQuanpinOnly ? fontPillBold : fontPill, isQuanpinOnly ? Argb(255, 255, 255, 255) : theme.PillIdleFg, qpRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(qpRect, HudHitKind.SelectQuanpinOnly));
             curX += 46f * s;
 
             // "五笔" pill
             var wbRect = new RectF(curX, headerY, 42f * s, pillH);
-            FillRoundedRect(g, isWubiMode ? Argb(245, 16, 185, 129) : Argb(150, 44, 51, 68), wbRect.X, wbRect.Y, wbRect.Width, wbRect.Height, 6f * s);
-            DrawRoundedRect(g, isWubiMode ? Argb(230, 167, 243, 208) : Argb(80, 105, 120, 150), 1f * s, wbRect.X, wbRect.Y, wbRect.Width, wbRect.Height, 6f * s);
-            DrawText(g, "五笔", isWubiMode ? fontPillBold : fontPill, isWubiMode ? Argb(255, 255, 255, 255) : Argb(220, 195, 208, 230), wbRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, isWubiMode ? theme.WubiActiveBg : theme.PillIdleBg, wbRect.X, wbRect.Y, wbRect.Width, wbRect.Height, 6f * s);
+            DrawRoundedRect(g, isWubiMode ? theme.WubiActiveBorder : theme.PillIdleBorder, 1f * s, wbRect.X, wbRect.Y, wbRect.Width, wbRect.Height, 6f * s);
+            DrawText(g, "五笔", isWubiMode ? fontPillBold : fontPill, isWubiMode ? Argb(255, 255, 255, 255) : theme.PillIdleFg, wbRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(wbRect, HudHitKind.SelectWubi86));
             curX += 46f * s;
 
             // "设置" pill
             var setRect = new RectF(curX, headerY, 46f * s, pillH);
-            FillRoundedRect(g, Argb(145, 50, 56, 78), setRect.X, setRect.Y, setRect.Width, setRect.Height, 6f * s);
-            DrawRoundedRect(g, Argb(120, 130, 155, 205), 1f * s, setRect.X, setRect.Y, setRect.Width, setRect.Height, 6f * s);
-            DrawText(g, "设置", fontPill, Argb(245, 215, 228, 250), setRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, theme.SettingsBtnBg, setRect.X, setRect.Y, setRect.Width, setRect.Height, 6f * s);
+            DrawRoundedRect(g, theme.SettingsBtnBorder, 1f * s, setRect.X, setRect.Y, setRect.Width, setRect.Height, 6f * s);
+            DrawText(g, "设置", fontPill, theme.SettingsBtnFg, setRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(setRect, HudHitKind.OpenSettings));
 
             // Right buttons: Close, Click-through, IME CN/EN pill
             float closeW = 24f * s;
             var closeRect = new RectF(width - padX - closeW, headerY, closeW, pillH);
-            FillRoundedRect(g, Argb(145, 58, 42, 48), closeRect.X, closeRect.Y, closeRect.Width, closeRect.Height, 6f * s);
-            DrawText(g, "×", fontTitle, Argb(230, 240, 170, 175), closeRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, theme.CloseBtnBg, closeRect.X, closeRect.Y, closeRect.Width, closeRect.Height, 6f * s);
+            DrawText(g, "×", fontTitle, theme.CloseBtnFg, closeRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(closeRect, HudHitKind.HideWindow));
 
             float ctW = 54f * s;
             var ctRect = new RectF(closeRect.X - ctW - 5f * s, headerY, ctW, pillH);
-            uint ctBg = clickThrough ? Argb(220, 200, 120, 32) : Argb(130, 44, 51, 68);
-            uint ctFg = clickThrough ? Argb(255, 255, 248, 235) : Argb(190, 175, 188, 210);
+            uint ctBg = clickThrough ? theme.ClickThroughActiveBg : theme.ClickThroughIdleBg;
+            uint ctFg = clickThrough ? theme.ClickThroughActiveFg : theme.ClickThroughIdleFg;
             FillRoundedRect(g, ctBg, ctRect.X, ctRect.Y, ctRect.Width, ctRect.Height, 6f * s);
             DrawText(g, clickThrough ? "穿透中" : "可拖动", fontPill, ctFg, ctRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(ctRect, HudHitKind.ToggleClickThrough));
@@ -230,15 +235,15 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
             float imeW = 72f * s;
             var imeRect = new RectF(ctRect.X - imeW - 5f * s, headerY, imeW, pillH);
             bool cnActive = imeEnabled && isChineseMode;
-            uint imeBg = cnActive ? Argb(220, 22, 138, 92) : Argb(140, 52, 58, 74);
-            uint imeFg = cnActive ? Argb(255, 235, 255, 245) : Argb(200, 180, 192, 212);
+            uint imeBg = cnActive ? theme.ImeCnBg : theme.ImeOffBg;
+            uint imeFg = cnActive ? theme.ImeCnFg : theme.ImeOffFg;
             FillRoundedRect(g, imeBg, imeRect.X, imeRect.Y, imeRect.Width, imeRect.Height, 6f * s);
             string imeLabel = !imeEnabled ? "输入:关" : (isChineseMode ? "输入:中" : "输入:英");
             DrawText(g, imeLabel, fontPillBold, imeFg, imeRect, StringAlignmentCenter, StringAlignmentCenter);
             _hitRegions.Add(new HudHitRegion(imeRect, HudHitKind.ToggleImeChinese));
 
             // Divider
-            GdipCreatePen1(Argb(55, 150, 170, 210), 1f * s, UnitPixel, out nint divPen);
+            GdipCreatePen1(theme.Divider, 1f * s, UnitPixel, out nint divPen);
             float divY = headerY + pillH + 7f * s;
             GdipDrawLine(g, divPen, padX, divY, width - padX, divY);
             GdipDeletePen(divPen);
@@ -256,9 +261,9 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
             float row2X = padX + 60f * s;
 
             bool renderShape = showShapeHints || activeScheme.Id.Equals("xiaohe_yx", StringComparison.OrdinalIgnoreCase);
-            DrawRow(g, Row0, row0X, startY, keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
-            DrawRow(g, row1, row1X, startY + (keyH + gapY), keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
-            DrawRow(g, Row2, row2X, startY + (keyH + gapY) * 2, keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
+            DrawRow(g, Row0, row0X, startY, keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, theme, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
+            DrawRow(g, row1, row1X, startY + (keyH + gapY), keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, theme, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
+            DrawRow(g, Row2, row2X, startY + (keyH + gapY) * 2, keyW, keyH, gapX, s, activeScheme, pressedKeys, liveHighlight, renderShape, isWubiMode, theme, fontKey, fontInitial, fontFinal, fontFinalSmall, fontShape);
 
             // Footer bar
             float footerY = startY + (keyH + gapY) * 3 + 3f * s;
@@ -272,14 +277,29 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                         : activeScheme.ZeroInitialHint));
 
             string rightFooter = string.IsNullOrEmpty(liveStatChip)
-                ? "Shift 中英 · Ctrl+Alt+P 显隐 · 右键菜单"
+                ? "Shift 中英 · Ctrl+滚轮/拖右下角调大小"
                 : liveStatChip;
-            var footerLeft = new RectF(padX, footerY, width - padX * 2 - 235f * s, footerH);
-            DrawText(g, zeroHint, fontFooter, Argb(215, 215, 200, 165), footerLeft, StringAlignmentNear, StringAlignmentCenter);
+            float rightReserve = clickThrough ? 240f * s : 256f * s;
+            var footerLeft = new RectF(padX, footerY, width - padX * 2 - rightReserve, footerH);
+            DrawText(g, zeroHint, fontFooter, theme.FooterLeft, footerLeft, StringAlignmentNear, StringAlignmentCenter);
 
-            var footerRight = new RectF(width - padX - 240f * s, footerY, 240f * s, footerH);
-            uint rightColor = string.IsNullOrEmpty(liveStatChip) ? Argb(165, 165, 180, 205) : Argb(240, 52, 211, 153);
+            var footerRight = new RectF(width - padX - rightReserve + (clickThrough ? 0f : 4f * s), footerY, 236f * s, footerH);
+            uint rightColor = string.IsNullOrEmpty(liveStatChip) ? theme.FooterRightIdle : theme.FooterRightStat;
             DrawText(g, rightFooter, fontFooter, rightColor, footerRight, StringAlignmentFar, StringAlignmentCenter);
+
+            // Bottom-right drag-to-resize grip when interactive
+            if (!clickThrough)
+            {
+                float gripSize = 18f * s;
+                var gripRect = new RectF(width - gripSize - 3f * s, height - gripSize - 3f * s, gripSize, gripSize);
+                GdipCreatePen1(theme.ResizeGrip, 1.4f * s, UnitPixel, out nint gripPen);
+                float gx2 = width - 7f * s;
+                float gy2 = height - 7f * s;
+                GdipDrawLine(g, gripPen, gx2 - 9f * s, gy2, gx2, gy2 - 9f * s);
+                GdipDrawLine(g, gripPen, gx2 - 5f * s, gy2, gx2, gy2 - 5f * s);
+                GdipDeletePen(gripPen);
+                _hitRegions.Add(new HudHitRegion(gripRect, HudHitKind.ResizeGrip));
+            }
         }
         finally
         {
@@ -298,8 +318,10 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
     private static void DrawRow(
         nint g, string[] keys, float startX, float y, float keyW, float keyH, float gapX, float s,
         ShuangpinScheme scheme, IReadOnlySet<string> pressedKeys, bool liveHighlight, bool renderShape, bool isWubiMode,
+        HudTheme theme,
         nint fontKey, nint fontInitial, nint fontFinal, nint fontFinalSmall, nint fontShape)
     {
+        float keyR = theme.KeyCornerRadius * s;
         for (int i = 0; i < keys.Length; i++)
         {
             string keyLabel = keys[i];
@@ -308,16 +330,16 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
             bool isPressed = liveHighlight && pressedKeys.Contains(keyLabel);
             bool hasSpecialInitial = !isWubiMode && !string.IsNullOrWhiteSpace(mapping?.Initial);
 
-            uint bgColor = isPressed ? Argb(248, 42, 118, 236) : (hasSpecialInitial ? Argb(235, 42, 42, 54) : Argb(232, 33, 38, 52));
-            uint borderColor = isPressed ? Argb(255, 145, 212, 255) : (hasSpecialInitial ? Argb(145, 238, 168, 62) : Argb(90, 108, 126, 162));
+            uint bgColor = isPressed ? theme.KeyPressedBg : (hasSpecialInitial ? theme.KeySpecialBg : theme.KeyBg);
+            uint borderColor = isPressed ? theme.KeyPressedBorder : (hasSpecialInitial ? theme.KeySpecialBorder : theme.KeyBorder);
             float borderWidth = isPressed ? 1.8f * s : 1f * s;
 
-            FillRoundedRect(g, bgColor, x, y, keyW, keyH, 8f * s);
-            DrawRoundedRect(g, borderColor, borderWidth, x, y, keyW, keyH, 8f * s);
+            FillRoundedRect(g, bgColor, x, y, keyW, keyH, keyR);
+            DrawRoundedRect(g, borderColor, borderWidth, x, y, keyW, keyH, keyR);
 
             // Top-left: Key letter
             var letterRect = new RectF(x + 6f * s, y + 3f * s, 24f * s, 19f * s);
-            DrawText(g, keyLabel, fontKey, isPressed ? Argb(255, 255, 255, 255) : Argb(255, 238, 244, 255), letterRect, StringAlignmentNear, StringAlignmentNear);
+            DrawText(g, keyLabel, fontKey, isPressed ? theme.KeyLetterPressed : theme.KeyLetter, letterRect, StringAlignmentNear, StringAlignmentNear);
 
             if (isWubiMode)
             {
@@ -326,9 +348,9 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                     int split = wbHint.Length > 4 ? 4 : wbHint.Length;
                     string line1 = wbHint[..split];
                     string line2 = wbHint.Length > split ? wbHint[split..] : "";
-                    DrawText(g, line1, fontShape, Argb(245, 110, 231, 183), new RectF(x + 3f * s, y + 23f * s, keyW - 6f * s, 15f * s), StringAlignmentCenter, StringAlignmentCenter);
+                    DrawText(g, line1, fontShape, theme.WubiLine1, new RectF(x + 3f * s, y + 23f * s, keyW - 6f * s, 15f * s), StringAlignmentCenter, StringAlignmentCenter);
                     if (!string.IsNullOrEmpty(line2))
-                        DrawText(g, line2, fontShape, Argb(220, 147, 197, 253), new RectF(x + 3f * s, y + 39f * s, keyW - 6f * s, 15f * s), StringAlignmentCenter, StringAlignmentCenter);
+                        DrawText(g, line2, fontShape, theme.WubiLine2, new RectF(x + 3f * s, y + 39f * s, keyW - 6f * s, 15f * s), StringAlignmentCenter, StringAlignmentCenter);
                 }
                 continue;
             }
@@ -337,12 +359,12 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
             if (hasSpecialInitial)
             {
                 var initRect = new RectF(x + keyW - 30f * s, y + 4f * s, 25f * s, 18f * s);
-                DrawText(g, mapping!.Initial!, fontInitial, isPressed ? Argb(255, 255, 232, 140) : Argb(255, 255, 188, 72), initRect, StringAlignmentFar, StringAlignmentNear);
+                DrawText(g, mapping!.Initial!, fontInitial, isPressed ? theme.KeyInitialPressed : theme.KeyInitial, initRect, StringAlignmentFar, StringAlignmentNear);
             }
             else if (renderShape && !string.IsNullOrWhiteSpace(mapping?.ShapeHint))
             {
                 var shRect = new RectF(x + keyW - 36f * s, y + 4f * s, 31f * s, 16f * s);
-                DrawText(g, mapping!.ShapeHint!, fontShape, Argb(200, 251, 191, 36), shRect, StringAlignmentFar, StringAlignmentNear);
+                DrawText(g, mapping!.ShapeHint!, fontShape, theme.KeyShape, shRect, StringAlignmentFar, StringAlignmentNear);
             }
 
             // Finals
@@ -352,15 +374,15 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                 if (finals.Length == 1)
                 {
                     var fRect = new RectF(x + 3f * s, y + 24f * s, keyW - 6f * s, 28f * s);
-                    DrawText(g, finals[0], fontFinal, isPressed ? Argb(255, 255, 255, 255) : Argb(255, 118, 212, 255), fRect, StringAlignmentCenter, StringAlignmentCenter);
+                    DrawText(g, finals[0], fontFinal, isPressed ? theme.KeyFinalPressed1 : theme.KeyFinal1, fRect, StringAlignmentCenter, StringAlignmentCenter);
                 }
                 else
                 {
                     var f1Rect = new RectF(x + 3f * s, y + 22f * s, keyW - 6f * s, 16f * s);
                     var f2Rect = new RectF(x + 3f * s, y + 38f * s, keyW - 6f * s, 16f * s);
                     nint useFont = (finals[0].Length > 3 || finals[1].Length > 3) ? fontFinalSmall : fontFinal;
-                    DrawText(g, finals[0], useFont, isPressed ? Argb(255, 255, 255, 255) : Argb(255, 118, 212, 255), f1Rect, StringAlignmentCenter, StringAlignmentCenter);
-                    DrawText(g, finals[1], useFont, isPressed ? Argb(255, 225, 250, 235) : Argb(255, 148, 232, 190), f2Rect, StringAlignmentCenter, StringAlignmentCenter);
+                    DrawText(g, finals[0], useFont, isPressed ? theme.KeyFinalPressed1 : theme.KeyFinal1, f1Rect, StringAlignmentCenter, StringAlignmentCenter);
+                    DrawText(g, finals[1], useFont, isPressed ? theme.KeyFinalPressed2 : theme.KeyFinal2, f2Rect, StringAlignmentCenter, StringAlignmentCenter);
                 }
             }
         }

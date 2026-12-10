@@ -306,6 +306,10 @@ if (Directory.Exists(dictsDir))
     TypeAndCheck(bigEng, "nzmle", "你怎么了", "简拼整句：nzmle -> 你怎么了");
     TypeAndCheck(bigEng, "wxhn", "我喜欢你", "简拼整句：wxhn -> 我喜欢你");
     TypeAndCheck(bigEng, "jintiantianq", "今天天气", "长句半输入实时补全：jintiantianq -> 今天天气");
+    bigEng.Clear(); foreach (char c in "zhileid") bigEng.ProcessChar(c);
+    var stZld = bigEng.GetViewState();
+    Assert(stZld.Candidates.Count > 0 && stZld.Candidates[0].Text == "之类的" && !stZld.Candidates.Any(c => c.Text == "在伦敦"),
+        "半输入精确前缀补全：zhileid -> 之类的（绝不误出在伦敦）", string.Join(",", stZld.Candidates.Select(c => c.Text)));
     TypeAndCheck(bigEng, "wmjttqbc", "我们今天天气不错", "纯简拼长句：wmjttqbc -> 我们今天天气不错");
 
     // Test odd-key Shuangpin live completion
@@ -460,6 +464,9 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
             "续写文本清洗前导标点并限制长度");
         Assert(LlamaCppBackend.CountMeaningfulChars("吗？") < 3 && LlamaCppBackend.CountMeaningfulChars("公园散步。") >= 3,
             "过滤无价值的过短续写尾巴（如仅 1-2 字）");
+        Assert(LlamaCppBackend.IsLowValueContinuation("可以帮我纠错", "好的，我可以帮你") &&
+            !LlamaCppBackend.IsLowValueContinuation("今天天气真不错，我想去", "公园散步。"),
+            "过滤对话式套话续写，保留自然流畅短语");
 
         // Regression test: when top candidate already fits context best, FuseScores must NOT shuffle or hijack it
         var alreadyGood = new List<CandidateItem>
@@ -475,6 +482,38 @@ Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySessi
         try { Directory.Delete(tempAiDir, recursive: true); } catch { }
     }
 }
+
+// 14. 外观主题、自定义颜色与缩放配置序列化测试
+var legacyCfg = System.Text.Json.JsonSerializer.Deserialize("{}", CoreJsonContext.Default.AppConfig);
+Assert(legacyCfg is not null && legacyCfg.ThemeMode == ThemeMode.FollowSystem &&
+    legacyCfg.ThemePreset == "default" && legacyCfg.CornerStyle == CornerStyle.Standard &&
+    legacyCfg.CandidateScalePercent == 100 && legacyCfg.CandidateOpacity == 248 &&
+    legacyCfg.CandidateBgColor is null && legacyCfg.HudBgColor is null,
+    "旧版 config.json 默认跟随系统主题与标准外观");
+
+var customCfg = new AppConfig
+{
+    ThemeMode = ThemeMode.Light,
+    ThemePreset = "sakura",
+    CornerStyle = CornerStyle.Rounded,
+    ScalePercent = 125,
+    CandidateScalePercent = 115,
+    CandidateOpacity = 230,
+    CandidateBgColor = "#FFF8FA",
+    CandidateTextColor = "#1E293B",
+    CandidateAccentColor = "#EC4899",
+    HudBgColor = "#F8FAFC",
+    HudKeyColor = "#FFFFFF",
+    HudAccentColor = "#DB2777"
+};
+string customCfgJson = System.Text.Json.JsonSerializer.Serialize(customCfg, CoreJsonContext.Default.AppConfig);
+var parsedCfg = System.Text.Json.JsonSerializer.Deserialize(customCfgJson, CoreJsonContext.Default.AppConfig);
+Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
+    parsedCfg.ThemePreset == "sakura" && parsedCfg.CornerStyle == CornerStyle.Rounded &&
+    parsedCfg.ScalePercent == 125 && parsedCfg.CandidateScalePercent == 115 &&
+    parsedCfg.CandidateOpacity == 230 && parsedCfg.CandidateBgColor == "#FFF8FA" &&
+    parsedCfg.HudAccentColor == "#DB2777",
+    "自定义主题、颜色与缩放配置完整持久化");
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

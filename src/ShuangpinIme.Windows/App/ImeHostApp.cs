@@ -147,8 +147,11 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _hudVisible;
     private bool _candVisible;
     private bool _isDragging;
+    private bool _isResizingHud;
     private int _dragOffsetX;
     private int _dragOffsetY;
+    private int _resizeStartMouseX;
+    private int _resizeStartScalePct;
     private int _hudX;
     private int _hudY;
     private int _candX;
@@ -290,7 +293,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
         return 0;
     }
 
-    private float GetEffectiveScale() => (_dpi / 96f) * (Math.Clamp(_config.ScalePercent, 60, 180) / 100f);
+    private float GetEffectiveScale() => (_dpi / 96f) * (Math.Clamp(_config.ScalePercent, 60, 160) / 100f);
+    private float GetCandidateEffectiveScale() => (_dpi / 96f) * (Math.Clamp(_config.CandidateScalePercent, 75, 160) / 100f);
 
     private void LoadAppIcons()
     {
@@ -465,12 +469,13 @@ internal sealed unsafe class ImeHostApp : IDisposable
         string? statChip = score.SessionChars > 0
             ? $"速度 {score.CurrentCpm}字/分 · 准确 {score.AccuracyPercent:F0}% · 评级 {score.Grade}"
             : null;
+        var hudTheme = ThemeEngine.ResolveHudTheme(_config);
         _hudRenderer.RenderToLayeredWindow(
-            _hudHwnd, _hudX, _hudY, GetEffectiveScale(), _config.Opacity,
+            _hudHwnd, _hudX, _hudY, GetEffectiveScale(), Math.Clamp(_config.Opacity, (byte)75, (byte)255),
             _engine.ActiveScheme, _schemes, _pressedKeys,
             _config.ClickThrough, _config.LiveHighlight,
             _config.ImeEnabled, _engine.IsChineseMode, _config.ShowShapeHintsOnHud,
-            _engine.InputMode, statChip);
+            _engine.InputMode, statChip, hudTheme);
     }
 
     private void RefreshCandidateWindow()
@@ -493,7 +498,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
             return;
         }
 
-        float scale = _dpi / 96f;
+        float scale = GetCandidateEffectiveScale();
         bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
         var (w, h) = _candRenderer.Measure(state, scale, showShape);
 
@@ -511,7 +516,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 _candX = Math.Max(8, screenW - w - 8);
         }
 
-        _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, state, showShape);
+        var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
+        byte candAlpha = Math.Clamp(_config.CandidateOpacity, (byte)120, (byte)255);
+        _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, candAlpha, state, showShape, candTheme);
     }
 
     private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
@@ -1110,6 +1117,15 @@ internal sealed unsafe class ImeHostApp : IDisposable
                             ToggleClickThrough(); return 0;
                         case HudHitKind.HideWindow:
                             ToggleHudVisible(); return 0;
+                        case HudHitKind.ResizeGrip:
+                            if (GetCursorPos(out var ptResize))
+                            {
+                                _isResizingHud = true;
+                                _resizeStartMouseX = ptResize.X;
+                                _resizeStartScalePct = Math.Clamp(_config.ScalePercent, 60, 160);
+                                SetCapture(hwnd);
+                            }
+                            return 0;
                     }
                 }
                 if (GetCursorPos(out var pt))
@@ -1123,7 +1139,19 @@ internal sealed unsafe class ImeHostApp : IDisposable
             }
 
             case WM_MOUSEMOVE:
-                if (_isDragging && GetCursorPos(out var ptMove))
+                if (_isResizingHud && GetCursorPos(out var ptRMove))
+                {
+                    float baseWidthAt100 = KeyboardRenderer.BaseLogicalWidth * (_dpi / 96f);
+                    int dx = ptRMove.X - _resizeStartMouseX;
+                    int newPct = Math.Clamp(_resizeStartScalePct + (int)MathF.Round(dx / baseWidthAt100 * 100f), 60, 160);
+                    if (newPct != _config.ScalePercent)
+                    {
+                        _config.ScalePercent = newPct;
+                        RedrawHud();
+                        _settingsWindow.RedrawIfVisible();
+                    }
+                }
+                else if (_isDragging && GetCursorPos(out var ptMove))
                 {
                     _hudX = ptMove.X - _dragOffsetX;
                     _hudY = ptMove.Y - _dragOffsetY;
@@ -1132,7 +1160,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 return 0;
 
             case WM_LBUTTONUP:
-                if (_isDragging)
+                if (_isResizingHud)
+                {
+                    _isResizingHud = false;
+                    ReleaseCapture();
+                    SaveConfig();
+                    _settingsWindow.RedrawIfVisible();
+                }
+                else if (_isDragging)
                 {
                     _isDragging = false;
                     ReleaseCapture();
@@ -1147,20 +1182,41 @@ internal sealed unsafe class ImeHostApp : IDisposable
             case WM_MOUSEWHEEL:
             {
                 short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                _config.Opacity = (byte)Math.Clamp(_config.Opacity + (delta > 0 ? 15 : -15), 75, 255);
+                if (IsKeyDown(VK_CONTROL))
+                {
+                    _config.ScalePercent = Math.Clamp(_config.ScalePercent + (delta > 0 ? 5 : -5), 60, 160);
+                }
+                else
+                {
+                    _config.Opacity = (byte)Math.Clamp(_config.Opacity + (delta > 0 ? 15 : -15), 75, 255);
+                }
                 SaveConfig();
                 RedrawHud();
+                _settingsWindow.RedrawIfVisible();
                 return 0;
             }
 
             case WM_SETCURSOR:
                 if (GetCursorPos(out var ptCur) && ScreenToClient(hwnd, ref ptCur))
                 {
-                    bool over = _hudRenderer.HitRegions.Any(r => r.Contains(ptCur.X, ptCur.Y));
-                    SetCursor(LoadCursorW(0, over ? IDC_HAND : IDC_ARROW));
+                    var hit = _hudRenderer.HitRegions.FirstOrDefault(r => r.Contains(ptCur.X, ptCur.Y));
+                    int cursorId = hit.Kind == HudHitKind.ResizeGrip
+                        ? IDC_SIZENWSE
+                        : (hit.Kind != HudHitKind.None ? IDC_HAND : IDC_ARROW);
+                    SetCursor(LoadCursorW(0, cursorId));
                     return 1;
                 }
                 break;
+
+            case WM_SETTINGCHANGE:
+                if (_config.ThemeMode == ThemeMode.FollowSystem ||
+                    string.Equals(_config.ThemePreset, "system", StringComparison.OrdinalIgnoreCase))
+                {
+                    RedrawHud();
+                    RefreshCandidateWindow();
+                    _settingsWindow.SyncSystemThemeAndRedraw();
+                }
+                return 0;
 
             case WM_DPICHANGED:
                 _dpi = (uint)(wParam & 0xFFFF);
@@ -1197,7 +1253,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 if (wParam == TimerAutoHideHud)
                 {
                     KillTimer(hwnd, TimerAutoHideHud);
-                    if (_config.AutoHideHudWhenIdle && !_engine.HasActiveComposition && !_isDragging && _hudVisible)
+                    if (_config.AutoHideHudWhenIdle && !_engine.HasActiveComposition && !_isDragging && !_isResizingHud && _hudVisible)
                     {
                         _hudVisible = false;
                         ShowWindow(_hudHwnd, SW_HIDE);
@@ -1447,6 +1503,16 @@ internal sealed unsafe class ImeHostApp : IDisposable
             }
         }
 
+        // Pressing Enter when NOT composing immediately ends the current sentence & cancels any pending AI ghost completion
+        if (kb.vkCode == VK_RETURN && !_engine.HasActiveComposition)
+        {
+            _engine.DismissGhostText();
+            _engine.DismissAssociation();
+            _aiService.ResetContext();
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            return CallNextHookEx(_hHook, nCode, wParam, lParam);
+        }
+
         var viewState = _engine.GetViewState();
 
         // Dismiss standalone ghost text on Esc or any non-Tab key
@@ -1504,6 +1570,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 {
                     string? raw = _engine.CommitRawEnglish();
                     if (!string.IsNullOrEmpty(raw)) SendTextToInputTarget(raw);
+                    _engine.DismissGhostText();
+                    _aiService.ResetContext();
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1560,9 +1628,24 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     if (cnPunct is not null)
                     {
                         SendTextToInputTarget(cnPunct);
-                        _aiService.RecordCommittedText(cnPunct);
+                        if (cnPunct is "。" or "！" or "？" or "；")
+                        {
+                            _engine.DismissGhostText();
+                            _aiService.ResetContext();
+                            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                        }
+                        else
+                        {
+                            _aiService.RecordCommittedText(cnPunct);
+                        }
                         return 1;
                     }
+                }
+                else if (ascii.Value is '.' or '!' or '?' or ';')
+                {
+                    _engine.DismissGhostText();
+                    _aiService.ResetContext();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                 }
 
                 if (_config.FullWidthMode && (ascii.Value == ' ' || (ascii.Value >= 0x21 && ascii.Value <= 0x7E)))
@@ -1657,6 +1740,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
             return;
         }
 
+        // Never pop ghost text mid-composition (prevents distracting candidate bar resizing)
+        _engine.DismissGhostText();
+
         string raw = _engine.RawInput;
         var topCands = _engine.GetTopCandidatesSnapshot(6);
 
@@ -1674,35 +1760,22 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 });
             });
         }
-
-        if (_config.AiGhostCompletionEnabled && topCands.Count > 0)
-        {
-            string topPreview = topCands[0].Text;
-            _aiService.RequestGhostCompletion((ctxSnap, ghost) =>
-            {
-                PostToUi(() =>
-                {
-                    if (string.Equals(_engine.RawInput, raw, StringComparison.Ordinal))
-                    {
-                        _engine.SetGhostText(ghost);
-                        RefreshCandidateWindow();
-                    }
-                });
-            }, pendingCompositionPreview: topPreview);
-        }
     }
 
     private void TriggerAiGhostAfterCommit()
     {
         if (!_config.AiEnabled || !_config.AiGhostCompletionEnabled) return;
         string expectedCtx = _aiService.CurrentContext;
-        if (expectedCtx.Length < 2) return;
+        if (expectedCtx.Length < 4) return;
+        char lastCh = expectedCtx[^1];
+        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；') return;
 
         _aiService.RequestGhostCompletion((ctxSnap, ghost) =>
         {
             PostToUi(() =>
             {
                 if (!_engine.HasActiveComposition &&
+                    !string.IsNullOrEmpty(_aiService.CurrentContext) &&
                     string.Equals(_aiService.CurrentContext, expectedCtx, StringComparison.Ordinal))
                 {
                     _engine.SetGhostText(ghost);
@@ -1836,8 +1909,90 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void ToggleTopMostFromSettings() => ToggleAlwaysOnTop();
     public void ToggleClickThroughFromSettings() => ToggleClickThrough();
     public void ToggleLiveHighlightFromSettings() { _config.LiveHighlight = !_config.LiveHighlight; if (!_config.LiveHighlight) _pressedKeys.Clear(); SaveConfig(); RedrawHud(); }
-    public void SetOpacityFromSettings(byte alpha) { _config.Opacity = alpha; SaveConfig(); RedrawHud(); }
-    public void SetScaleFromSettings(int pct) { _config.ScalePercent = pct; SaveConfig(); RedrawHud(); }
+    public void SetOpacityFromSettings(byte alpha, bool save = true)
+    {
+        _config.Opacity = Math.Clamp(alpha, (byte)75, (byte)255);
+        if (save) SaveConfig();
+        RedrawHud();
+    }
+
+    public void SetScaleFromSettings(int pct, bool save = true)
+    {
+        _config.ScalePercent = Math.Clamp(pct, 60, 160);
+        if (save) SaveConfig();
+        RedrawHud();
+    }
+
+    public void SetCandidateScaleFromSettings(int pct, bool save = true)
+    {
+        _config.CandidateScalePercent = Math.Clamp(pct, 75, 160);
+        if (save) SaveConfig();
+        RefreshCandidateWindow();
+    }
+
+    public void SetCandidateOpacityFromSettings(byte alpha, bool save = true)
+    {
+        _config.CandidateOpacity = Math.Clamp(alpha, (byte)120, (byte)255);
+        if (save) SaveConfig();
+        RefreshCandidateWindow();
+    }
+
+    public void SetThemeModeFromSettings(ThemeMode mode)
+    {
+        _config.ThemeMode = mode;
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+        _settingsWindow.SyncSystemThemeAndRedraw();
+    }
+
+    public void SetThemePresetFromSettings(string presetId)
+    {
+        _config.ThemePreset = presetId;
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+        _settingsWindow.SyncSystemThemeAndRedraw();
+    }
+
+    public void SetCornerStyleFromSettings(CornerStyle style)
+    {
+        _config.CornerStyle = style;
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    public void SetCustomColorFromSettings(string targetKey, string? hex)
+    {
+        switch (targetKey)
+        {
+            case "candBg": _config.CandidateBgColor = hex; break;
+            case "candText": _config.CandidateTextColor = hex; break;
+            case "candAccent": _config.CandidateAccentColor = hex; break;
+            case "hudBg": _config.HudBgColor = hex; break;
+            case "hudKey": _config.HudKeyColor = hex; break;
+            case "hudAccent": _config.HudAccentColor = hex; break;
+        }
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    public void ResetCustomColorsFromSettings()
+    {
+        _config.CandidateBgColor = null;
+        _config.CandidateTextColor = null;
+        _config.CandidateAccentColor = null;
+        _config.HudBgColor = null;
+        _config.HudKeyColor = null;
+        _config.HudAccentColor = null;
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    public void SaveConfigFromSettings() => SaveConfig();
     public void ToggleAutoUpdateFromSettings()
     {
         _config.AutoUpdateDicts = !_config.AutoUpdateDicts;

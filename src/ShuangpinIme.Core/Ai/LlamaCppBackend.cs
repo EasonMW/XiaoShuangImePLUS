@@ -209,7 +209,14 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
 
     public string? PredictContinuation(string context, int maxTokens, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(context) || context.Length < 2) return null;
+        if (string.IsNullOrWhiteSpace(context)) return null;
+        string trimmedCtx = context.TrimEnd();
+        if (CountMeaningfulChars(trimmedCtx) < 4) return null;
+
+        // Never suggest a continuation right after a finished sentence
+        char lastCh = trimmedCtx[^1];
+        if (lastCh is '。' or '！' or '？' or '!' or '?' or ';' or '；')
+            return null;
 
         lock (_sync)
         {
@@ -298,8 +305,10 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
             }
 
             string result = CleanContinuation(sb.ToString());
-            // Require at least 3 meaningful characters so Tab completion genuinely saves keystrokes
-            return CountMeaningfulChars(result) >= 3 ? result : null;
+            // Require at least 3 meaningful characters and filter out chatbot/echo filler
+            if (CountMeaningfulChars(result) < 3) return null;
+            if (IsLowValueContinuation(trimmedCtx, result)) return null;
+            return result;
         }
     }
 
@@ -405,6 +414,24 @@ public sealed unsafe class LlamaCppBackend : ILocalLlmBackend
                 count++;
         }
         return count;
+    }
+
+    internal static bool IsLowValueContinuation(string context, string continuation)
+    {
+        // Filter instruct-model chatbot replies when user is just typing a message
+        string[] fillerPrefixes = ["好的", "是的", "当然", "请问", "你好", "您好", "谢谢", "抱歉"];
+        foreach (string p in fillerPrefixes)
+        {
+            if (continuation.StartsWith(p, StringComparison.Ordinal))
+                return true;
+        }
+
+        // Filter repetitive echoing of the last 2+ chars of context
+        if (context.Length >= 2 && continuation.Length >= 2 &&
+            continuation.StartsWith(context[^2..], StringComparison.Ordinal))
+            return true;
+
+        return false;
     }
 
     public void Dispose()

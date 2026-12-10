@@ -18,6 +18,20 @@ public enum InputMode
     WubiAndPinyin = 5              // 五笔86 + 拼音混输
 }
 
+public enum ThemeMode
+{
+    FollowSystem = 0, // 跟随 Windows 系统深浅色
+    Dark = 1,         // 深色模式
+    Light = 2         // 浅色模式
+}
+
+public enum CornerStyle
+{
+    Compact = 0,      // 紧凑圆角
+    Standard = 1,     // 标准圆角
+    Rounded = 2       // 柔和圆润
+}
+
 public sealed class KeyMapping
 {
     [JsonPropertyName("initial")]
@@ -227,7 +241,7 @@ public sealed class AppConfig
     public bool AiEnabled { get; set; } = false;
 
     [JsonPropertyName("aiContextRerankEnabled")]
-    public bool AiContextRerankEnabled { get; set; } = true;
+    public bool AiContextRerankEnabled { get; set; } = false;
 
     [JsonPropertyName("aiGhostCompletionEnabled")]
     public bool AiGhostCompletionEnabled { get; set; } = true;
@@ -236,13 +250,46 @@ public sealed class AppConfig
     public int AiIdleUnloadMinutes { get; set; } = 5;
 
     [JsonPropertyName("aiTriggerDelayMs")]
-    public int AiTriggerDelayMs { get; set; } = 280;
+    public int AiTriggerDelayMs { get; set; } = 320;
 
     [JsonPropertyName("aiModelFileName")]
     public string AiModelFileName { get; set; } = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
 
     [JsonPropertyName("aiThreads")]
     public int AiThreads { get; set; } = 0;
+
+    [JsonPropertyName("themeMode")]
+    public ThemeMode ThemeMode { get; set; } = ThemeMode.FollowSystem;
+
+    [JsonPropertyName("themePreset")]
+    public string ThemePreset { get; set; } = "default";
+
+    [JsonPropertyName("cornerStyle")]
+    public CornerStyle CornerStyle { get; set; } = CornerStyle.Standard;
+
+    [JsonPropertyName("candidateScalePercent")]
+    public int CandidateScalePercent { get; set; } = 100;
+
+    [JsonPropertyName("candidateOpacity")]
+    public byte CandidateOpacity { get; set; } = 248;
+
+    [JsonPropertyName("candidateBgColor")]
+    public string? CandidateBgColor { get; set; }
+
+    [JsonPropertyName("candidateTextColor")]
+    public string? CandidateTextColor { get; set; }
+
+    [JsonPropertyName("candidateAccentColor")]
+    public string? CandidateAccentColor { get; set; }
+
+    [JsonPropertyName("hudBgColor")]
+    public string? HudBgColor { get; set; }
+
+    [JsonPropertyName("hudKeyColor")]
+    public string? HudKeyColor { get; set; }
+
+    [JsonPropertyName("hudAccentColor")]
+    public string? HudAccentColor { get; set; }
 }
 
 public sealed class AppReleaseManifest

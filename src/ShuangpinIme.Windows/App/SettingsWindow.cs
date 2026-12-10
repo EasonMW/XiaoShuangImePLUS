@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using ShuangpinIme.Core.Ai;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Windows.Native;
+using ShuangpinIme.Windows.Rendering;
 using static ShuangpinIme.Windows.Native.GdiPlus;
 using static ShuangpinIme.Windows.Native.Win32;
 
@@ -23,6 +24,19 @@ internal enum SettingsAction
     ToggleLiveHighlight,
     SetOpacity,
     SetScale,
+    StepScale,
+    SetCandidateScale,
+    StepCandidateScale,
+    SetCandidateOpacity,
+    SetThemeMode,
+    SetThemePreset,
+    SetCornerStyle,
+    PickCustomColor,
+    ResetCustomColors,
+    SliderHudScale,
+    SliderHudOpacity,
+    SliderCandScale,
+    SliderCandOpacity,
     ToggleAutoUpdate,
     UpdateDictNow,
     ImportDict,
@@ -66,8 +80,8 @@ internal readonly struct SettingsHit
 internal sealed unsafe class SettingsWindow : IDisposable
 {
     private const string ClassName = "XiaoShuangSettingsWndClass";
-    private const int BaseW = 740;
-    private const int BaseH = 510;
+    private const int BaseW = 768;
+    private const int BaseH = 548;
 
     private static SettingsWindow? _instance;
 
@@ -86,7 +100,11 @@ internal sealed unsafe class SettingsWindow : IDisposable
     private int _dragOffX;
     private int _dragOffY;
 
-    // In-app dark-Fluent modal dialog state (renders on top of Settings window, zero ugly Win32 MessageBox!)
+    // Active slider drag state
+    private SettingsAction _activeSlider;
+    private RectF _activeSliderRect;
+
+    // In-app modal dialog state
     private string? _dialogTitle;
     private string? _dialogBody;
     private string? _dialogPrimaryLabel;
@@ -96,7 +114,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
     public bool IsVisible => _hwnd != 0 && _isVisible;
 
-    private static readonly string[] TabNames = ["输入方案", "AI 预测", "键盘与外观", "打字评分", "词库与更新", "系统与常规"];
+    private static readonly string[] TabNames = ["输入方案", "AI 预测", "主题与美化", "键盘提示窗", "打字评分", "词库与更新", "系统与常规"];
     private static readonly (string Label, int Minutes)[] IdleUnloadItems = [("3 分钟", 3), ("5 分钟", 5), ("10 分钟", 10), ("常驻", 0)];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
     [
@@ -108,8 +126,21 @@ internal sealed unsafe class SettingsWindow : IDisposable
         (InputMode.WubiAndPinyin, "五笔 + 拼音混输", "五笔全拼无缝切换")
     ];
 
-    private static readonly (string Label, byte Val)[] OpacityItems = [("100%", 255), ("90%", 232), ("80%", 204), ("65%", 166), ("50%", 128)];
-    private static readonly int[] ScaleItems = [80, 90, 100, 115, 130];
+    private static readonly (ThemeMode Mode, string Label)[] ThemeModeItems =
+    [
+        (ThemeMode.FollowSystem, "跟随系统"),
+        (ThemeMode.Dark, "深色"),
+        (ThemeMode.Light, "浅色")
+    ];
+
+    private static readonly (CornerStyle Style, string Label)[] CornerItems =
+    [
+        (CornerStyle.Compact, "紧凑"),
+        (CornerStyle.Standard, "标准"),
+        (CornerStyle.Rounded, "圆润")
+    ];
+
+    private static readonly int[] QuickScaleItems = [75, 90, 100, 115, 130, 150];
 
     public SettingsWindow(ImeHostApp host, nint hInstance)
     {
@@ -152,9 +183,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 ClassName, "小双输入法 - 设置中心", WS_POPUP | WS_VISIBLE,
                 _winX, _winY, BaseW, BaseH, 0, 0, _hInstance, 0);
 
-            int dark = 1;
+            ApplyDwmThemeAttribute();
             int round = DWMWCP_ROUND;
-            DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, in dark, sizeof(int));
             DwmSetWindowAttribute(_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, in round, sizeof(int));
 
             uint d = GetDpiForWindow(_hwnd);
@@ -170,12 +200,26 @@ internal sealed unsafe class SettingsWindow : IDisposable
         }
         else
         {
+            ApplyDwmThemeAttribute();
             _isVisible = true;
             ShowWindow(_hwnd, 5); // SW_SHOW
             SetForegroundWindow(_hwnd);
         }
 
         Redraw();
+    }
+
+    private void ApplyDwmThemeAttribute()
+    {
+        if (_hwnd == 0) return;
+        int dark = ThemeEngine.ResolveIsLight(_host.Config.ThemeMode) ? 0 : 1;
+        DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, in dark, sizeof(int));
+    }
+
+    public void SyncSystemThemeAndRedraw()
+    {
+        ApplyDwmThemeAttribute();
+        RedrawIfVisible();
     }
 
     public void ShowModalDialog(string title, string body, string primaryLabel = "确定", Action? onPrimary = null, string? secondaryLabel = null, bool isError = false)
@@ -226,6 +270,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             float s = _dpi / 96f;
             int w = (int)MathF.Round(BaseW * s);
             int h = (int)MathF.Round(BaseH * s);
+            var th = ThemeEngine.ResolveSettingsTheme(_host.Config);
 
             nint memDc = CreateCompatibleDC(hdc);
             var bmi = new BITMAPINFO
@@ -249,10 +294,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 try
                 {
                     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-                    // Native Windows ClearType subpixel rendering for razor-sharp text!
                     GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
-                    GdipGraphicsClear(g, Argb(255, 19, 24, 36));
-                    DrawUi(g, w, h, s);
+                    GdipGraphicsClear(g, th.CanvasBg);
+                    DrawUi(g, w, h, s, th);
                 }
                 finally { GdipDeleteGraphics(g); }
 
@@ -271,78 +315,73 @@ internal sealed unsafe class SettingsWindow : IDisposable
         }
     }
 
-    private void DrawUi(nint g, int w, int h, float s)
+    private void DrawUi(nint g, int w, int h, float s, SettingsTheme th)
     {
         _hits.Clear();
 
         GdipCreateFont(_fontFamily, 17f * s, FontStyleBold, UnitPixel, out nint fBrand);
         GdipCreateFont(_fontFamily, 14f * s, FontStyleBold, UnitPixel, out nint fSection);
-        GdipCreateFont(_fontFamily, 13f * s, FontStyleBold, UnitPixel, out nint fItemBold);
-        GdipCreateFont(_fontFamily, 12.5f * s, FontStyleRegular, UnitPixel, out nint fItem);
+        GdipCreateFont(_fontFamily, 12.8f * s, FontStyleBold, UnitPixel, out nint fItemBold);
+        GdipCreateFont(_fontFamily, 12.2f * s, FontStyleRegular, UnitPixel, out nint fItem);
         GdipCreateFont(_fontFamily, 10.5f * s, FontStyleRegular, UnitPixel, out nint fSub);
         GdipCreateFont(_fontFamily, 20f * s, FontStyleBold, UnitPixel, out nint fStat);
 
         try
         {
-            // 100% opaque rich dark-Fluent canvas (zero bleed-through)
-            FillRoundedRect(g, Argb(255, 19, 24, 36), 0, 0, w, h, 0);
+            FillRoundedRect(g, th.CanvasBg, 0, 0, w, h, 0);
 
-            // Left sidebar background with crisp vertical separator
-            float sideW = 182f * s;
-            FillRoundedRect(g, Argb(255, 25, 31, 46), 0, 0, sideW, h, 0);
-            GdipCreatePen1(Argb(255, 42, 52, 74), 1f * s, UnitPixel, out nint sepPen);
+            // Left sidebar
+            float sideW = 180f * s;
+            FillRoundedRect(g, th.SidebarBg, 0, 0, sideW, h, 0);
+            GdipCreatePen1(th.SidebarSep, 1f * s, UnitPixel, out nint sepPen);
             GdipDrawLine(g, sepPen, sideW, 0, sideW, h);
             GdipDeletePen(sepPen);
 
             // Outer 1px crisp border
-            DrawRoundedRect(g, Argb(255, 52, 65, 92), 1f * s, 0.5f, 0.5f, w - 1f, h - 1f, 0);
+            DrawRoundedRect(g, th.OuterBorder, 1f * s, 0.5f, 0.5f, w - 1f, h - 1f, 0);
 
-            // Brand badge ("双") + title in sidebar
-            FillRoundedRect(g, Argb(255, 37, 99, 235), 14f * s, 20f * s, 30f * s, 30f * s, 8f * s);
-            DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(14f * s, 20f * s, 30f * s, 30f * s), StringAlignmentCenter, StringAlignmentCenter);
-            DrawText(g, "小双输入法 PLUS", fItemBold, Argb(255, 248, 250, 252), new RectF(50f * s, 18f * s, sideW - 54f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(50f * s, 38f * s, sideW - 54f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            // Brand badge
+            FillRoundedRect(g, th.Accent, 14f * s, 20f * s, 30f * s, 30f * s, 8f * s);
+            DrawText(g, "双", fBrand, th.AccentText, new RectF(14f * s, 20f * s, 30f * s, 30f * s), StringAlignmentCenter, StringAlignmentCenter);
+            DrawText(g, "小双输入法 PLUS", fItemBold, th.TextPrimary, new RectF(50f * s, 18f * s, sideW - 54f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, th.TextMuted, new RectF(50f * s, 38f * s, sideW - 54f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
-            float tabY = 84f * s;
+            float tabY = 76f * s;
             for (int i = 0; i < TabNames.Length; i++)
             {
                 bool active = i == _activeTab;
-                var tr = new RectF(12f * s, tabY + i * 44f * s, sideW - 24f * s, 36f * s);
-                if (active)
-                {
-                    FillRoundedRect(g, Argb(235, 37, 99, 235), tr.X, tr.Y, tr.Width, tr.Height, 9f * s);
-                }
-                else
-                {
-                    FillRoundedRect(g, Argb(70, 42, 50, 72), tr.X, tr.Y, tr.Width, tr.Height, 9f * s);
-                }
-                DrawText(g, TabNames[i], active ? fItemBold : fItem, active ? Argb(255, 255, 255, 255) : Argb(215, 195, 208, 230),
+                var tr = new RectF(12f * s, tabY + i * 38f * s, sideW - 24f * s, 33f * s);
+                FillRoundedRect(g, active ? th.Accent : th.TabIdleBg, tr.X, tr.Y, tr.Width, tr.Height, 9f * s);
+                DrawText(g, TabNames[i], active ? fItemBold : fItem, active ? th.AccentText : th.TabIdleFg,
                     new RectF(tr.X + 14f * s, tr.Y, tr.Width - 20f * s, tr.Height), StringAlignmentNear, StringAlignmentCenter);
                 _hits.Add(new SettingsHit(tr, SettingsAction.SwitchTab, i));
             }
 
             // Close button (top right)
             var closeRect = new RectF(w - 40f * s, 14f * s, 26f * s, 26f * s);
-            FillRoundedRect(g, Argb(160, 62, 42, 48), closeRect.X, closeRect.Y, closeRect.Width, closeRect.Height, 7f * s);
-            DrawText(g, "×", fSection, Argb(240, 248, 180, 185), closeRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, th.CloseBg, closeRect.X, closeRect.Y, closeRect.Width, closeRect.Height, 7f * s);
+            DrawText(g, "×", fSection, th.CloseFg, closeRect, StringAlignmentCenter, StringAlignmentCenter);
             _hits.Add(new SettingsHit(closeRect, SettingsAction.Close));
 
             // Right content area
             float cx = sideW + 22f * s;
             float cw = w - cx - 22f * s;
-            float cy = 22f * s;
+            float cy = 20f * s;
 
-            if (_activeTab == 0) DrawSchemesTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 1) DrawAiTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 2) DrawAppearanceTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 3) DrawStatsTab(g, cx, cy, cw, s, fBrand, fSection, fItemBold, fItem, fSub, fStat);
-            else if (_activeTab == 4) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
-            else DrawSystemTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
+            switch (_activeTab)
+            {
+                case 0: DrawSchemesTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+                case 1: DrawAiTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+                case 2: DrawBeautifyTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+                case 3: DrawHudTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+                case 4: DrawStatsTab(g, cx, cy, cw, s, th, fBrand, fSection, fItemBold, fItem, fSub, fStat); break;
+                case 5: DrawLexiconTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub, fStat); break;
+                default: DrawSystemTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
+            }
 
-            // Render in-app dark-Fluent modal overlay on top if active
             if (_dialogTitle is not null)
-                DrawModalOverlay(g, w, h, s, fSection, fItemBold, fItem);
+                DrawModalOverlay(g, w, h, s, th, fSection, fItemBold, fItem);
         }
         finally
         {
@@ -355,9 +394,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
         }
     }
 
-    private void DrawSchemesTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub)
+    private void DrawSchemesTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
     {
-        DrawText(g, "输入模式", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "输入模式", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 32f * s;
 
         int cols = 3;
@@ -370,16 +409,16 @@ internal sealed unsafe class SettingsWindow : IDisposable
             int r = i / cols, c = i % cols;
             var rect = new RectF(x + c * (cardW + gap), y + r * (cardH + gap), cardW, cardH);
             bool active = _host.CurrentInputMode == ModeCards[i].Mode;
-            FillRoundedRect(g, active ? Argb(235, 37, 99, 235) : Argb(220, 30, 36, 52), rect.X, rect.Y, rect.Width, rect.Height, 10f * s);
-            DrawRoundedRect(g, active ? Argb(240, 147, 197, 253) : Argb(80, 100, 120, 155), 1.1f * s, rect.X, rect.Y, rect.Width, rect.Height, 10f * s);
+            FillRoundedRect(g, active ? th.CardActiveBg : th.CardBg, rect.X, rect.Y, rect.Width, rect.Height, 10f * s);
+            DrawRoundedRect(g, active ? th.CardActiveBorder : th.CardBorder, 1.1f * s, rect.X, rect.Y, rect.Width, rect.Height, 10f * s);
 
-            DrawText(g, ModeCards[i].Title, fBold, Argb(255, 255, 255, 255), new RectF(rect.X + 10f * s, rect.Y + 8f * s, rect.Width - 16f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, ModeCards[i].Sub, fSub, active ? Argb(230, 219, 234, 254) : Argb(180, 155, 170, 195), new RectF(rect.X + 10f * s, rect.Y + 29f * s, rect.Width - 16f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, ModeCards[i].Title, fBold, active ? th.AccentText : th.TextPrimary, new RectF(rect.X + 10f * s, rect.Y + 8f * s, rect.Width - 16f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, ModeCards[i].Sub, fSub, active ? th.CardActiveSub : th.TextMuted, new RectF(rect.X + 10f * s, rect.Y + 29f * s, rect.Width - 16f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
             _hits.Add(new SettingsHit(rect, SettingsAction.SelectInputMode, (int)ModeCards[i].Mode));
         }
 
         y += 2 * (cardH + gap) + 18f * s;
-        DrawText(g, "主流双拼方案（点击即刻切换）", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "主流双拼方案（点击即刻切换）", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 32f * s;
 
         int sCols = 4;
@@ -394,91 +433,357 @@ internal sealed unsafe class SettingsWindow : IDisposable
             var rect = new RectF(x + c * (sCardW + gap), y + r * (sCardH + gap), sCardW, sCardH);
             bool active = _host.ActiveSchemeId.Equals(sc.Id, StringComparison.OrdinalIgnoreCase);
 
-            FillRoundedRect(g, active ? Argb(235, 14, 165, 233) : Argb(220, 30, 36, 52), rect.X, rect.Y, rect.Width, rect.Height, 9f * s);
-            DrawRoundedRect(g, active ? Argb(240, 186, 230, 253) : Argb(75, 100, 120, 155), 1f * s, rect.X, rect.Y, rect.Width, rect.Height, 9f * s);
-            DrawText(g, sc.Name, active ? fBold : fNorm, Argb(255, 245, 250, 255), rect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, active ? th.CardActiveBg : th.CardBg, rect.X, rect.Y, rect.Width, rect.Height, 9f * s);
+            DrawRoundedRect(g, active ? th.CardActiveBorder : th.CardBorder, 1f * s, rect.X, rect.Y, rect.Width, rect.Height, 9f * s);
+            DrawText(g, sc.Name, active ? fBold : fNorm, active ? th.AccentText : th.TextPrimary, rect, StringAlignmentCenter, StringAlignmentCenter);
             _hits.Add(new SettingsHit(rect, SettingsAction.SelectScheme, 0, sc.Id));
         }
     }
 
-    private void DrawAppearanceTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub)
+    private void DrawBeautifyTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
     {
-        DrawText(g, "键盘提示悬浮窗", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        var cfg = _host.Config;
+        var candTheme = ThemeEngine.ResolveCandidateTheme(cfg);
+        var hudTheme = ThemeEngine.ResolveHudTheme(cfg);
+
+        // Header + Theme Mode segmented control + Corner Style
+        DrawText(g, "主题与美化", fSec, th.TextPrimary, new RectF(x, y, 160f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        string resolvedTag = cfg.ThemeMode == ThemeMode.FollowSystem
+            ? $"系统当前：{(ThemeEngine.ResolveIsLight(cfg.ThemeMode) ? "浅色" : "深色")}"
+            : "";
+        if (!string.IsNullOrEmpty(resolvedTag))
+            DrawText(g, resolvedTag, fSub, th.TextMuted, new RectF(x + 96f * s, y + 2f * s, 160f * s, 22f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 30f * s;
 
-        var cfg = _host.Config;
-        // Master switch
-        y = DrawToggleRow(g, x, y, w, s, "开启键盘提示悬浮窗", "总开关：关闭后打字也不会弹出键盘提示 (Ctrl+Alt+P)", cfg.ShowHud, SettingsAction.ToggleShowHud, fBold, fSub, enabled: true);
-
-        // Sub-options (visually indented & dimmed when master switch is OFF)
-        float subX = x + 14f * s;
-        float subW = w - 14f * s;
-        bool subEnabled = cfg.ShowHud;
-        y = DrawToggleRow(g, subX, y, subW, s, "仅打字时自动弹出", "空闲 1.8 秒后自动隐藏，关闭则常驻桌面", cfg.AutoHideHudWhenIdle, SettingsAction.ToggleAutoHideHud, fBold, fSub, enabled: subEnabled);
-        y = DrawToggleRow(g, subX, y, subW, s, "显示鹤形 / 五笔字根口诀", "在键帽上同步展示辅助码与字根提示", cfg.ShowShapeHintsOnHud, SettingsAction.ToggleShapeHints, fBold, fSub, enabled: subEnabled);
-        y = DrawToggleRow(g, subX, y, subW, s, "实时按键高亮", "敲击键盘时同步点亮悬浮键帽", cfg.LiveHighlight, SettingsAction.ToggleLiveHighlight, fBold, fSub, enabled: subEnabled);
-
-        // Compact behavior chips row: AlwaysOnTop + ClickThrough
-        float chipW = (subW - 10f * s) / 2f;
-        float chipH = 38f * s;
-        DrawMiniSwitchChip(g, subX, y, chipW, chipH, s, "悬浮窗置顶", cfg.AlwaysOnTop, SettingsAction.ToggleTopMost, fNorm, subEnabled);
-        DrawMiniSwitchChip(g, subX + chipW + 10f * s, y, chipW, chipH, s, "鼠标穿透 (Ctrl+Alt+T)", cfg.ClickThrough, SettingsAction.ToggleClickThrough, fNorm, subEnabled);
-        y += chipH + 14f * s;
-
-        DrawText(g, "透明度", fBold, subEnabled ? Argb(235, 226, 232, 240) : Argb(110, 148, 163, 184), new RectF(subX, y, 64f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
-        float px = subX + 70f * s;
-        for (int i = 0; i < OpacityItems.Length; i++)
+        // Row 1: Theme Mode (left) + Corner Style (right)
+        float modeBtnW = 72f * s;
+        float btnH = 28f * s;
+        float mx = x;
+        for (int i = 0; i < ThemeModeItems.Length; i++)
         {
-            bool cur = Math.Abs(cfg.Opacity - OpacityItems[i].Val) <= 10;
-            var r = new RectF(px + i * 72f * s, y, 64f * s, 28f * s);
-            uint bg = !subEnabled ? Argb(110, 30, 36, 50) : (cur ? Argb(235, 37, 99, 235) : Argb(210, 34, 41, 58));
-            FillRoundedRect(g, bg, r.X, r.Y, r.Width, r.Height, 7f * s);
-            DrawText(g, OpacityItems[i].Label, fNorm, subEnabled ? Argb(255, 245, 250, 255) : Argb(110, 148, 163, 184), r, StringAlignmentCenter, StringAlignmentCenter);
-            if (subEnabled) _hits.Add(new SettingsHit(r, SettingsAction.SetOpacity, OpacityItems[i].Val));
+            bool cur = cfg.ThemeMode == ThemeModeItems[i].Mode;
+            var r = new RectF(mx, y, modeBtnW, btnH);
+            FillRoundedRect(g, cur ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawRoundedRect(g, cur ? th.AccentBorder : th.CardBorder, 1f * s, r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawText(g, ThemeModeItems[i].Label, cur ? fBold : fNorm, cur ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(r, SettingsAction.SetThemeMode, (int)ThemeModeItems[i].Mode));
+            mx += modeBtnW + 6f * s;
+        }
+
+        // Right: Corner Style chips
+        float cornerW = 54f * s;
+        float cornerTotalW = cornerW * 3 + 12f * s;
+        float cxRight = x + w - cornerTotalW;
+        DrawText(g, "圆角", fSub, th.TextMuted, new RectF(cxRight - 36f * s, y, 32f * s, btnH), StringAlignmentFar, StringAlignmentCenter);
+        for (int i = 0; i < CornerItems.Length; i++)
+        {
+            bool cur = cfg.CornerStyle == CornerItems[i].Style;
+            var r = new RectF(cxRight + i * (cornerW + 6f * s), y, cornerW, btnH);
+            FillRoundedRect(g, cur ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawRoundedRect(g, cur ? th.AccentBorder : th.CardBorder, 1f * s, r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawText(g, CornerItems[i].Label, cur ? fBold : fNorm, cur ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(r, SettingsAction.SetCornerStyle, (int)CornerItems[i].Style));
         }
 
         y += 36f * s;
-        DrawText(g, "缩放比例", fBold, subEnabled ? Argb(235, 226, 232, 240) : Argb(110, 148, 163, 184), new RectF(subX, y, 64f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
-        for (int i = 0; i < ScaleItems.Length; i++)
+
+        // Row 2: Theme Color Presets
+        float pGap = 6f * s;
+        float pW = (w - pGap * (ThemeEngine.Presets.Length - 1)) / ThemeEngine.Presets.Length;
+        float pH = 30f * s;
+        for (int i = 0; i < ThemeEngine.Presets.Length; i++)
         {
-            bool cur = cfg.ScalePercent == ScaleItems[i];
-            var r = new RectF(px + i * 72f * s, y, 64f * s, 28f * s);
-            uint bg = !subEnabled ? Argb(110, 30, 36, 50) : (cur ? Argb(235, 37, 99, 235) : Argb(210, 34, 41, 58));
-            FillRoundedRect(g, bg, r.X, r.Y, r.Width, r.Height, 7f * s);
-            DrawText(g, $"{ScaleItems[i]}%", fNorm, subEnabled ? Argb(255, 245, 250, 255) : Argb(110, 148, 163, 184), r, StringAlignmentCenter, StringAlignmentCenter);
-            if (subEnabled) _hits.Add(new SettingsHit(r, SettingsAction.SetScale, ScaleItems[i]));
+            var preset = ThemeEngine.Presets[i];
+            bool cur = string.Equals(cfg.ThemePreset, preset.Id, StringComparison.OrdinalIgnoreCase);
+            var r = new RectF(x + i * (pW + pGap), y, pW, pH);
+            FillRoundedRect(g, cur ? th.ChipActiveBg : th.CardBg, r.X, r.Y, r.Width, r.Height, 8f * s);
+            DrawRoundedRect(g, cur ? th.ChipActiveBorder : th.CardBorder, cur ? 1.4f * s : 1f * s, r.X, r.Y, r.Width, r.Height, 8f * s);
+
+            RgbColor dotRgb = ThemeEngine.GetPresetAccent(preset.Id);
+            float dotS = 11f * s;
+            FillRoundedRect(g, dotRgb.ToArgb(255), r.X + 8f * s, r.Y + (pH - dotS) / 2f, dotS, dotS, dotS / 2f);
+            DrawText(g, preset.Name, cur ? fBold : fNorm, th.TextPrimary,
+                new RectF(r.X + 22f * s, r.Y, r.Width - 26f * s, r.Height), StringAlignmentNear, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(r, SettingsAction.SetThemePreset, 0, preset.Id));
+        }
+
+        y += 40f * s;
+
+        // Live Preview Card (Candidate Bar + Mini Keyboard HUD side by side)
+        float prevH = 88f * s;
+        FillRoundedRect(g, th.CardBg, x, y, w, prevH, 11f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, x, y, w, prevH, 11f * s);
+        DrawLiveThemePreview(g, x + 12f * s, y + 10f * s, w - 24f * s, prevH - 20f * s, s, candTheme, hudTheme, fBold, fNorm, fSub);
+        y += prevH + 14f * s;
+
+        // Custom Colors Section Header + Reset button
+        DrawText(g, "自定义颜色（点击色块调色）", fBold, th.TextPrimary, new RectF(x, y, 240f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        bool hasCustom = !string.IsNullOrEmpty(cfg.CandidateBgColor) || !string.IsNullOrEmpty(cfg.CandidateTextColor) ||
+                         !string.IsNullOrEmpty(cfg.CandidateAccentColor) || !string.IsNullOrEmpty(cfg.HudBgColor) ||
+                         !string.IsNullOrEmpty(cfg.HudKeyColor) || !string.IsNullOrEmpty(cfg.HudAccentColor);
+        var resetRect = new RectF(x + w - 92f * s, y - 1f * s, 92f * s, 24f * s);
+        FillRoundedRect(g, hasCustom ? th.ChipActiveBg : th.ChipBg, resetRect.X, resetRect.Y, resetRect.Width, resetRect.Height, 6f * s);
+        DrawRoundedRect(g, hasCustom ? th.ChipActiveBorder : th.CardBorder, 1f * s, resetRect.X, resetRect.Y, resetRect.Width, resetRect.Height, 6f * s);
+        DrawText(g, "恢复默认", fSub, hasCustom ? th.TextPrimary : th.TextMuted, resetRect, StringAlignmentCenter, StringAlignmentCenter);
+        if (hasCustom) _hits.Add(new SettingsHit(resetRect, SettingsAction.ResetCustomColors));
+        y += 30f * s;
+
+        // Two side-by-side color groups: 输入框颜色 | 提示框颜色
+        float colGap = 10f * s;
+        float colW = (w - colGap) / 2f;
+        float grpH = 114f * s;
+
+        DrawColorGroupCard(g, x, y, colW, grpH, s, th, "输入框（候选窗）",
+            [
+                ("背景色", "candBg", candTheme.BaseBg, cfg.CandidateBgColor is not null),
+                ("文字色", "candText", candTheme.BaseText, cfg.CandidateTextColor is not null),
+                ("强调色", "candAccent", candTheme.BaseAccent, cfg.CandidateAccentColor is not null)
+            ], fBold, fSub);
+
+        DrawColorGroupCard(g, x + colW + colGap, y, colW, grpH, s, th, "提示框（键盘窗）",
+            [
+                ("背景色", "hudBg", hudTheme.BaseBg, cfg.HudBgColor is not null),
+                ("键帽色", "hudKey", hudTheme.BaseKey, cfg.HudKeyColor is not null),
+                ("高亮色", "hudAccent", hudTheme.BaseAccent, cfg.HudAccentColor is not null)
+            ], fBold, fSub);
+
+        y += grpH + 14f * s;
+
+        // Candidate bar size & opacity sliders
+        int candPct = Math.Clamp(cfg.CandidateScalePercent, 75, 160);
+        y = DrawSliderRow(g, x, y, w, s, th, "输入框大小", $"{candPct}%",
+            (candPct - 75f) / (160f - 75f), SettingsAction.SliderCandScale,
+            SettingsAction.StepCandidateScale, true, fBold, fNorm, fSub);
+
+        byte candAlpha = Math.Clamp(cfg.CandidateOpacity, (byte)120, (byte)255);
+        int candAlphaPct = (int)MathF.Round(candAlpha / 255f * 100f);
+        DrawSliderRow(g, x, y, w, s, th, "输入框不透明度", $"{candAlphaPct}%",
+            (candAlpha - 120f) / (255f - 120f), SettingsAction.SliderCandOpacity,
+            SettingsAction.None, true, fBold, fNorm, fSub);
+    }
+
+    private void DrawLiveThemePreview(nint g, float x, float y, float w, float h, float s, CandidateTheme ct, HudTheme ht, nint fBold, nint fNorm, nint fSub)
+    {
+        float gap = 14f * s;
+        float leftW = w * 0.52f;
+        float rightW = w - leftW - gap;
+
+        // Left: Mini Candidate Bar Preview
+        float cr = MathF.Min(ct.CornerRadius * 0.85f * s, 12f * s);
+        FillRoundedRect(g, ct.Shadow, x, y + 1.5f * s, leftW, h, cr);
+        FillRoundedRect(g, ct.Bg, x, y, leftW, h - 1f * s, cr);
+        DrawRoundedRect(g, ct.Border, 1.2f * s, x, y, leftW, h - 1f * s, cr);
+
+        DrawText(g, "shuang'pin", fBold, ct.Preedit, new RectF(x + 10f * s, y + 5f * s, leftW - 60f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "1/4", fSub, ct.PageText, new RectF(x + leftW - 44f * s, y + 5f * s, 34f * s, 18f * s), StringAlignmentFar, StringAlignmentCenter);
+
+        GdipCreatePen1(ct.Divider, 1f * s, UnitPixel, out nint pen);
+        GdipDrawLine(g, pen, x + 10f * s, y + 26f * s, x + leftW - 10f * s, y + 26f * s);
+        GdipDeletePen(pen);
+
+        float hlY = y + 32f * s;
+        float hlH = 27f * s;
+        float itemR = MathF.Min(ct.ItemCornerRadius * 0.85f * s, 8f * s);
+        FillRoundedRect(g, ct.HighlightBg, x + 10f * s, hlY, 68f * s, hlH, itemR);
+        DrawText(g, "1.双拼", fBold, ct.HighlightText, new RectF(x + 14f * s, hlY, 60f * s, hlH), StringAlignmentCenter, StringAlignmentCenter);
+        DrawText(g, "2.爽", fNorm, ct.CandText, new RectF(x + 86f * s, hlY, 44f * s, hlH), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "3.霜", fNorm, ct.CandText, new RectF(x + 132f * s, hlY, 44f * s, hlH), StringAlignmentNear, StringAlignmentCenter);
+
+        // Right: Mini Keyboard HUD Preview
+        float rx = x + leftW + gap;
+        float hr = MathF.Min(ht.CornerRadius * 0.8f * s, 13f * s);
+        FillRoundedRect(g, ht.Bg, rx, y, rightW, h - 1f * s, hr);
+        DrawRoundedRect(g, ht.Border, 1.2f * s, rx, y, rightW, h - 1f * s, hr);
+
+        string[] keys = ["Q", "W", "E"];
+        string[] finals = ["iu", "ei", "e"];
+        float kw = (rightW - 28f * s) / 3f;
+        float kh = h - 18f * s;
+        float ky = y + 9f * s;
+        float kr = MathF.Min(ht.KeyCornerRadius * 0.85f * s, 9f * s);
+        for (int i = 0; i < 3; i++)
+        {
+            float kx = rx + 8f * s + i * (kw + 6f * s);
+            bool pressed = i == 1;
+            FillRoundedRect(g, pressed ? ht.KeyPressedBg : ht.KeyBg, kx, ky, kw, kh, kr);
+            DrawRoundedRect(g, pressed ? ht.KeyPressedBorder : ht.KeyBorder, pressed ? 1.4f * s : 1f * s, kx, ky, kw, kh, kr);
+            DrawText(g, keys[i], fBold, pressed ? ht.KeyLetterPressed : ht.KeyLetter, new RectF(kx + 5f * s, ky + 3f * s, 20f * s, 16f * s), StringAlignmentNear, StringAlignmentNear);
+            DrawText(g, finals[i], fSub, pressed ? ht.KeyFinalPressed1 : ht.KeyFinal1, new RectF(kx, ky + 22f * s, kw, 20f * s), StringAlignmentCenter, StringAlignmentCenter);
         }
     }
 
-    private void DrawMiniSwitchChip(nint g, float x, float y, float w, float h, float s, string label, bool isOn, SettingsAction action, nint font, bool enabled)
+    private void DrawColorGroupCard(
+        nint g, float x, float y, float w, float h, float s, SettingsTheme th,
+        string title, (string Label, string Key, RgbColor Current, bool IsCustom)[] items,
+        nint fBold, nint fSub)
+    {
+        FillRoundedRect(g, th.CardBg, x, y, w, h, 10f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, x, y, w, h, 10f * s);
+        DrawText(g, title, fBold, th.TextPrimary, new RectF(x + 12f * s, y + 8f * s, w - 24f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+
+        float itemGap = 7f * s;
+        float itemW = (w - 24f * s - itemGap * (items.Length - 1)) / items.Length;
+        float itemY = y + 34f * s;
+        float itemH = h - 44f * s;
+
+        for (int i = 0; i < items.Length; i++)
+        {
+            var it = items[i];
+            var r = new RectF(x + 12f * s + i * (itemW + itemGap), itemY, itemW, itemH);
+            FillRoundedRect(g, th.ChipBg, r.X, r.Y, r.Width, r.Height, 8f * s);
+            DrawRoundedRect(g, it.IsCustom ? th.ChipActiveBorder : th.CardBorder, it.IsCustom ? 1.3f * s : 1f * s, r.X, r.Y, r.Width, r.Height, 8f * s);
+
+            // Color swatch rectangle
+            float swW = r.Width - 14f * s;
+            float swH = 22f * s;
+            FillRoundedRect(g, it.Current.ToArgb(255), r.X + 7f * s, r.Y + 7f * s, swW, swH, 5f * s);
+            DrawRoundedRect(g, th.CardBorder, 1f * s, r.X + 7f * s, r.Y + 7f * s, swW, swH, 5f * s);
+
+            DrawText(g, it.Label, fSub, th.TextPrimary, new RectF(r.X, r.Y + 32f * s, r.Width, 16f * s), StringAlignmentCenter, StringAlignmentCenter);
+            DrawText(g, it.IsCustom ? it.Current.ToHex() : "跟随主题", fSub, th.TextMuted, new RectF(r.X, r.Y + 48f * s, r.Width, 15f * s), StringAlignmentCenter, StringAlignmentCenter);
+
+            _hits.Add(new SettingsHit(r, SettingsAction.PickCustomColor, 0, it.Key));
+        }
+    }
+
+    private void DrawHudTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
+    {
+        DrawText(g, "键盘提示悬浮窗", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 28f * s;
+
+        var cfg = _host.Config;
+        y = DrawToggleRow(g, x, y, w, s, th, "开启键盘提示悬浮窗", "总开关：关闭后打字也不会弹出键盘提示 (Ctrl+Alt+P)", cfg.ShowHud, SettingsAction.ToggleShowHud, fBold, fSub, enabled: true);
+
+        float subX = x + 12f * s;
+        float subW = w - 12f * s;
+        bool subEnabled = cfg.ShowHud;
+        y = DrawToggleRow(g, subX, y, subW, s, th, "仅打字时自动弹出", "空闲 1.8 秒后自动隐藏，关闭则常驻桌面", cfg.AutoHideHudWhenIdle, SettingsAction.ToggleAutoHideHud, fBold, fSub, enabled: subEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, th, "显示鹤形 / 五笔字根口诀", "在键帽上同步展示辅助码与字根提示", cfg.ShowShapeHintsOnHud, SettingsAction.ToggleShapeHints, fBold, fSub, enabled: subEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, th, "实时按键高亮", "敲击键盘时同步点亮悬浮键帽", cfg.LiveHighlight, SettingsAction.ToggleLiveHighlight, fBold, fSub, enabled: subEnabled);
+
+        float chipW = (subW - 10f * s) / 2f;
+        float chipH = 36f * s;
+        DrawMiniSwitchChip(g, subX, y, chipW, chipH, s, th, "悬浮窗置顶", cfg.AlwaysOnTop, SettingsAction.ToggleTopMost, fNorm, subEnabled);
+        DrawMiniSwitchChip(g, subX + chipW + 10f * s, y, chipW, chipH, s, th, "鼠标穿透 (Ctrl+Alt+T)", cfg.ClickThrough, SettingsAction.ToggleClickThrough, fNorm, subEnabled);
+        y += chipH + 14f * s;
+
+        // Smooth HUD Size Slider (60% ~ 160%) + Quick scale buttons
+        int scalePct = Math.Clamp(cfg.ScalePercent, 60, 160);
+        y = DrawSliderRow(g, subX, y, subW, s, th, "提示框大小", $"{scalePct}%",
+            (scalePct - 60f) / (160f - 60f), SettingsAction.SliderHudScale,
+            SettingsAction.StepScale, subEnabled, fBold, fNorm, fSub);
+
+        // Quick preset scale chips
+        float qGap = 6f * s;
+        float qW = (subW - qGap * (QuickScaleItems.Length - 1)) / QuickScaleItems.Length;
+        for (int i = 0; i < QuickScaleItems.Length; i++)
+        {
+            bool cur = scalePct == QuickScaleItems[i];
+            var r = new RectF(subX + i * (qW + qGap), y - 2f * s, qW, 24f * s);
+            uint bg = !subEnabled ? th.CardDisabledBg : (cur ? th.Accent : th.ChipBg);
+            FillRoundedRect(g, bg, r.X, r.Y, r.Width, r.Height, 6f * s);
+            DrawText(g, $"{QuickScaleItems[i]}%", fSub, !subEnabled ? th.TextDisabled : (cur ? th.AccentText : th.TextPrimary), r, StringAlignmentCenter, StringAlignmentCenter);
+            if (subEnabled) _hits.Add(new SettingsHit(r, SettingsAction.SetScale, QuickScaleItems[i]));
+        }
+        y += 30f * s;
+
+        // Smooth HUD Opacity Slider (30% ~ 100%)
+        byte alpha = Math.Clamp(cfg.Opacity, (byte)75, (byte)255);
+        int alphaPct = (int)MathF.Round(alpha / 255f * 100f);
+        y = DrawSliderRow(g, subX, y, subW, s, th, "提示框不透明度", $"{alphaPct}%",
+            (alpha - 75f) / (255f - 75f), SettingsAction.SliderHudOpacity,
+            SettingsAction.None, subEnabled, fBold, fNorm, fSub);
+
+        DrawText(g, "小技巧：在悬浮提示框上按住 Ctrl + 滚轮，或拖动右下角缩放柄，可直接调节大小；滚轮调节透明度。",
+            fSub, th.TextMuted, new RectF(subX, y + 2f * s, subW, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+    }
+
+    private float DrawSliderRow(
+        nint g, float x, float y, float w, float s, SettingsTheme th,
+        string label, string valueLabel, float ratio,
+        SettingsAction sliderAction, SettingsAction stepAction, bool enabled,
+        nint fBold, nint fNorm, nint fSub)
+    {
+        float h = 34f * s;
+        float labelW = 96f * s;
+        float valW = 48f * s;
+        float stepBtnW = stepAction != SettingsAction.None ? 24f * s : 0f;
+        float stepGap = stepAction != SettingsAction.None ? 6f * s : 0f;
+
+        DrawText(g, label, fBold, enabled ? th.TextPrimary : th.TextDisabled,
+            new RectF(x, y, labelW, h), StringAlignmentNear, StringAlignmentCenter);
+
+        float trackLeft = x + labelW + (stepAction != SettingsAction.None ? stepBtnW + stepGap : 0f);
+        float trackRight = x + w - valW - (stepAction != SettingsAction.None ? stepBtnW + stepGap : 0f);
+        float trackW = MathF.Max(60f * s, trackRight - trackLeft);
+        float trackH = 6f * s;
+        float trackY = y + (h - trackH) / 2f;
+
+        if (stepAction != SettingsAction.None)
+        {
+            var minusR = new RectF(x + labelW, y + 5f * s, stepBtnW, 24f * s);
+            FillRoundedRect(g, enabled ? th.ChipBg : th.CardDisabledBg, minusR.X, minusR.Y, minusR.Width, minusR.Height, 6f * s);
+            DrawRoundedRect(g, th.CardBorder, 1f * s, minusR.X, minusR.Y, minusR.Width, minusR.Height, 6f * s);
+            DrawText(g, "−", fNorm, enabled ? th.TextPrimary : th.TextDisabled, minusR, StringAlignmentCenter, StringAlignmentCenter);
+            if (enabled) _hits.Add(new SettingsHit(minusR, stepAction, -5));
+
+            var plusR = new RectF(trackRight + stepGap, y + 5f * s, stepBtnW, 24f * s);
+            FillRoundedRect(g, enabled ? th.ChipBg : th.CardDisabledBg, plusR.X, plusR.Y, plusR.Width, plusR.Height, 6f * s);
+            DrawRoundedRect(g, th.CardBorder, 1f * s, plusR.X, plusR.Y, plusR.Width, plusR.Height, 6f * s);
+            DrawText(g, "+", fNorm, enabled ? th.TextPrimary : th.TextDisabled, plusR, StringAlignmentCenter, StringAlignmentCenter);
+            if (enabled) _hits.Add(new SettingsHit(plusR, stepAction, 5));
+        }
+
+        // Slider track
+        float clamped = Math.Clamp(ratio, 0f, 1f);
+        FillRoundedRect(g, th.SliderTrack, trackLeft, trackY, trackW, trackH, trackH / 2f);
+        float fillW = MathF.Max(trackH, trackW * clamped);
+        FillRoundedRect(g, enabled ? th.SliderFill : th.ToggleDisabledTrack, trackLeft, trackY, fillW, trackH, trackH / 2f);
+
+        // Thumb
+        float thumbD = 16f * s;
+        float thumbX = trackLeft + trackW * clamped - thumbD / 2f;
+        float thumbY = y + (h - thumbD) / 2f;
+        FillRoundedRect(g, enabled ? th.SliderThumb : th.CardDisabledBg, thumbX, thumbY, thumbD, thumbD, thumbD / 2f);
+        DrawRoundedRect(g, enabled ? th.AccentBorder : th.CardBorder, 1.5f * s, thumbX, thumbY, thumbD, thumbD, thumbD / 2f);
+
+        if (enabled)
+            _hits.Add(new SettingsHit(new RectF(trackLeft - 6f * s, y, trackW + 12f * s, h), sliderAction));
+
+        DrawText(g, valueLabel, fSub, enabled ? th.TextSecondary : th.TextDisabled,
+            new RectF(x + w - valW + 4f * s, y, valW - 4f * s, h), StringAlignmentFar, StringAlignmentCenter);
+
+        return y + h + 4f * s;
+    }
+
+    private void DrawMiniSwitchChip(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string label, bool isOn, SettingsAction action, nint font, bool enabled)
     {
         var r = new RectF(x, y, w, h);
-        uint bg = !enabled ? Argb(115, 26, 31, 44) : (isOn ? Argb(225, 26, 72, 118) : Argb(215, 28, 34, 49));
-        uint border = !enabled ? Argb(40, 80, 95, 120) : (isOn ? Argb(180, 56, 189, 248) : Argb(70, 100, 120, 155));
+        uint bg = !enabled ? th.CardDisabledBg : (isOn ? th.ChipActiveBg : th.CardBg);
+        uint border = !enabled ? th.CardBorder : (isOn ? th.ChipActiveBorder : th.CardBorder);
         FillRoundedRect(g, bg, r.X, r.Y, r.Width, r.Height, 9f * s);
         DrawRoundedRect(g, border, 1f * s, r.X, r.Y, r.Width, r.Height, 9f * s);
-        DrawText(g, label, font, enabled ? Argb(245, 235, 244, 255) : Argb(115, 148, 163, 184),
+        DrawText(g, label, font, enabled ? th.TextPrimary : th.TextDisabled,
             new RectF(x + 12f * s, y, w - 54f * s, h), StringAlignmentNear, StringAlignmentCenter);
         string st = isOn ? "开" : "关";
-        DrawText(g, st, font, !enabled ? Argb(110, 148, 163, 184) : (isOn ? Argb(255, 52, 211, 153) : Argb(180, 148, 163, 184)),
+        DrawText(g, st, font, !enabled ? th.TextDisabled : (isOn ? Argb(255, 16, 185, 129) : th.TextMuted),
             new RectF(x + w - 38f * s, y, 28f * s, h), StringAlignmentFar, StringAlignmentCenter);
         if (enabled) _hits.Add(new SettingsHit(r, action));
     }
 
-    private void DrawStatsTab(nint g, float x, float y, float w, float s, nint fBrand, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
+    private void DrawStatsTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fBrand, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
     {
         var st = _host.GetTypingScore();
         bool hasSample = st.SessionChars > 0;
         string speed = hasSample ? $"{st.CurrentCpm} 字/分" : "—";
         string accuracy = hasSample ? $"{st.AccuracyPercent:F1}%" : "—";
         string firstChoice = hasSample ? $"{st.FirstChoicePercent:F1}%" : "—";
-        DrawText(g, "打字速度与准确率评分", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "打字速度与准确率评分", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 32f * s;
 
-        // Hero rating banner card
         float heroH = 92f * s;
-        FillRoundedRect(g, Argb(255, 27, 36, 56), x, y, w, heroH, 12f * s);
-        DrawRoundedRect(g, Argb(255, 59, 130, 246), 1.2f * s, x, y, w, heroH, 12f * s);
+        FillRoundedRect(g, th.CardBg, x, y, w, heroH, 12f * s);
+        DrawRoundedRect(g, th.AccentBorder, 1.2f * s, x, y, w, heroH, 12f * s);
 
         uint gradeBg = st.Grade switch
         {
@@ -492,98 +797,96 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawText(g, st.Grade, fStat, Argb(255, 255, 255, 255), new RectF(x + 16f * s, y + 15f * s, badgeS, badgeS), StringAlignmentCenter, StringAlignmentCenter);
 
         string rating = hasSample ? $"综合评级：{st.GradeTitle}   ({st.OverallScore} / 100 分)" : "等待提交候选";
-        DrawText(g, rating, fBrand, Argb(255, 248, 250, 252),
+        DrawText(g, rating, fBrand, th.TextPrimary,
             new RectF(x + 94f * s, y + 18f * s, w - 110f * s, 26f * s), StringAlignmentNear, StringAlignmentCenter);
-        DrawText(g, $"近期速度 {speed}  ·  准确率 {accuracy}  ·  首选命中 {firstChoice}", fNorm, Argb(255, 148, 163, 184),
+        DrawText(g, $"近期速度 {speed}  ·  准确率 {accuracy}  ·  首选命中 {firstChoice}", fNorm, th.TextMuted,
             new RectF(x + 94f * s, y + 50f * s, w - 110f * s, 22f * s), StringAlignmentNear, StringAlignmentCenter);
 
         y += heroH + 16f * s;
 
-        // 2x2 Metric Cards
         float gap = 12f * s;
         float cw = (w - gap) / 2f;
         float ch = 88f * s;
 
-        DrawDetailStatCard(g, x, y, cw, ch, s, speed, "近期打字速度", $"历史最高：{st.PeakCpm} 字/分", Argb(255, 56, 189, 248), fStat, fBold, fSub);
-        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, accuracy, "输入准确率", $"累计退格修正：{st.TotalBackspaces:N0} 次", Argb(255, 52, 211, 153), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x, y, cw, ch, s, th, speed, "近期打字速度", $"历史最高：{st.PeakCpm} 字/分", Argb(255, 14, 165, 233), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, th, accuracy, "输入准确率", $"累计退格修正：{st.TotalBackspaces:N0} 次", Argb(255, 16, 185, 129), fStat, fBold, fSub);
         y += ch + gap;
 
-        DrawDetailStatCard(g, x, y, cw, ch, s, firstChoice, "首选直接命中率", hasSample ? $"平均码长：{st.KeysPerChar:F2} 键/字" : "平均码长：—", Argb(255, 251, 191, 36), fStat, fBold, fSub);
-        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, $"{st.TotalChars:N0} 字", "累计输入总字数", $"本次会话：{st.SessionChars:N0} 字", Argb(255, 167, 139, 250), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x, y, cw, ch, s, th, firstChoice, "首选直接命中率", hasSample ? $"平均码长：{st.KeysPerChar:F2} 键/字" : "平均码长：—", Argb(255, 234, 150, 16), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, th, $"{st.TotalChars:N0} 字", "累计输入总字数", $"本次会话：{st.SessionChars:N0} 字", Argb(255, 139, 92, 246), fStat, fBold, fSub);
         y += ch + 18f * s;
 
-        DrawActionButton(g, x, y, 160f * s, 36f * s, s, "重置本次会话统计", false, SettingsAction.ResetTypingStats, fNorm);
-        DrawText(g, "评分规则：速度占 45% + 准确率占 35% + 首选命中率占 20%", fSub, Argb(255, 148, 163, 184),
+        DrawActionButton(g, x, y, 160f * s, 36f * s, s, th, "重置本次会话统计", false, SettingsAction.ResetTypingStats, fNorm);
+        DrawText(g, "评分规则：速度占 45% + 准确率占 35% + 首选命中率占 20%", fSub, th.TextMuted,
             new RectF(x + 172f * s, y, w - 172f * s, 36f * s), StringAlignmentNear, StringAlignmentCenter);
     }
 
-    private static void DrawDetailStatCard(nint g, float x, float y, float w, float h, float s, string value, string title, string sub, uint accent, nint fStat, nint fBold, nint fSub)
+    private static void DrawDetailStatCard(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string value, string title, string sub, uint accent, nint fStat, nint fBold, nint fSub)
     {
-        FillRoundedRect(g, Argb(255, 28, 34, 49), x, y, w, h, 11f * s);
-        DrawRoundedRect(g, Argb(255, 48, 60, 86), 1f * s, x, y, w, h, 11f * s);
+        FillRoundedRect(g, th.CardBg, x, y, w, h, 11f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, x, y, w, h, 11f * s);
         DrawText(g, value, fStat, accent, new RectF(x + 16f * s, y + 10f * s, w - 32f * s, 30f * s), StringAlignmentNear, StringAlignmentCenter);
-        DrawText(g, title, fBold, Argb(255, 235, 242, 255), new RectF(x + 16f * s, y + 42f * s, w - 32f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
-        DrawText(g, sub, fSub, Argb(255, 148, 163, 184), new RectF(x + 16f * s, y + 62f * s, w - 32f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, title, fBold, th.TextPrimary, new RectF(x + 16f * s, y + 42f * s, w - 32f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, sub, fSub, th.TextMuted, new RectF(x + 16f * s, y + 62f * s, w - 32f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
     }
 
-    private void DrawLexiconTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
+    private void DrawLexiconTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
     {
-        DrawText(g, "词库状态概览", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "词库状态概览", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 34f * s;
 
         float gap = 12f * s;
         float mw = (w - gap * 2) / 3f;
         float mh = 76f * s;
         string wubiStat = _host.WubiWordCount > 0 ? _host.WubiWordCount.ToString("N0") : "按需加载";
-        DrawStatCard(g, x, y, mw, mh, s, _host.PinyinWordCount.ToString("N0"), "高频拼音词条", Argb(255, 56, 189, 248), fStat, fSub);
-        DrawStatCard(g, x + mw + gap, y, mw, mh, s, wubiStat, "五笔 86 词库", Argb(255, 16, 185, 129), fStat, fSub);
-        DrawStatCard(g, x + (mw + gap) * 2, y, mw, mh, s, _host.UserLearnedCount.ToString("N0"), "个人习惯自学", Argb(255, 251, 191, 36), fStat, fSub);
+        DrawStatCard(g, x, y, mw, mh, s, th, _host.PinyinWordCount.ToString("N0"), "高频拼音词条", Argb(255, 14, 165, 233), fStat, fSub);
+        DrawStatCard(g, x + mw + gap, y, mw, mh, s, th, wubiStat, "五笔 86 词库", Argb(255, 16, 185, 129), fStat, fSub);
+        DrawStatCard(g, x + (mw + gap) * 2, y, mw, mh, s, th, _host.UserLearnedCount.ToString("N0"), "个人习惯自学", Argb(255, 234, 150, 16), fStat, fSub);
 
         y += mh + 20f * s;
-        y = DrawToggleRow(g, x, y, w, s, $"自动定期更新雾凇词库 (每{_host.Config.AutoUpdateIntervalDays}天)", "后台静默同步最新开源词库，不打扰打字", _host.Config.AutoUpdateDicts, SettingsAction.ToggleAutoUpdate, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, $"自动定期更新雾凇词库 (每{_host.Config.AutoUpdateIntervalDays}天)", "后台静默同步最新开源词库，不打扰打字", _host.Config.AutoUpdateDicts, SettingsAction.ToggleAutoUpdate, fBold, fSub);
 
         y += 14f * s;
-        DrawText(g, "词库与规则管理", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "词库与规则管理", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 34f * s;
 
         float bw = (w - gap) / 2f;
         float bh = 42f * s;
-        DrawActionButton(g, x, y, bw, bh, s, _host.IsUpdatingDict ? "正在更新中..." : "立即在线更新雾凇词库", true, SettingsAction.UpdateDictNow, fBold);
-        DrawActionButton(g, x + bw + gap, y, bw, bh, s, "导入词库 (.scel / .dict.yaml / .txt)", false, SettingsAction.ImportDict, fNorm);
+        DrawActionButton(g, x, y, bw, bh, s, th, _host.IsUpdatingDict ? "正在更新中..." : "立即在线更新雾凇词库", true, SettingsAction.UpdateDictNow, fBold);
+        DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导入词库 (.scel / .dict.yaml / .txt)", false, SettingsAction.ImportDict, fNorm);
         y += bh + gap;
-        DrawActionButton(g, x, y, bw, bh, s, "导入自定义双拼规则 (.json)", false, SettingsAction.ImportRule, fNorm);
-        DrawActionButton(g, x + bw + gap, y, bw, bh, s, "导出当前双拼规则模板 (.json)", false, SettingsAction.ExportRule, fNorm);
+        DrawActionButton(g, x, y, bw, bh, s, th, "导入自定义双拼规则 (.json)", false, SettingsAction.ImportRule, fNorm);
+        DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导出当前双拼规则模板 (.json)", false, SettingsAction.ExportRule, fNorm);
     }
 
-    private void DrawSystemTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub)
+    private void DrawSystemTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
     {
-        DrawText(g, "系统与启动", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "系统与启动", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 32f * s;
 
-        y = DrawToggleRow(g, x, y, w, s, "开机自动启动小双输入法", "登录 Windows 时自动在通知栏静默启动", IsAutoStartEnabled(), SettingsAction.ToggleAutoStart, fBold, fSub);
-        y = DrawToggleRow(g, x, y, w, s, "启用全局中文输入法", "关闭后仅作为双拼键盘提示工具使用", _host.Config.ImeEnabled, SettingsAction.ToggleImeEnabled, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "开机自动启动小双输入法", "登录 Windows 时自动在通知栏静默启动", IsAutoStartEnabled(), SettingsAction.ToggleAutoStart, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "启用全局中文输入法", "关闭后仅作为双拼键盘提示工具使用", _host.Config.ImeEnabled, SettingsAction.ToggleImeEnabled, fBold, fSub);
 
-        // 3 compact chips: 中文标点 / 全角字符 / 繁体输出
         float cGap = 8f * s;
         float cW = (w - cGap * 2) / 3f;
         float cH = 38f * s;
-        DrawMiniSwitchChip(g, x, y, cW, cH, s, "中文标点", _host.Config.ChinesePunctuation, SettingsAction.ToggleChinesePunctuation, fNorm, true);
-        DrawMiniSwitchChip(g, x + cW + cGap, y, cW, cH, s, "全角字符", _host.Config.FullWidthMode, SettingsAction.ToggleFullWidth, fNorm, true);
-        DrawMiniSwitchChip(g, x + (cW + cGap) * 2, y, cW, cH, s, "繁体输出", _host.Config.TraditionalChinese, SettingsAction.ToggleTraditional, fNorm, true);
+        DrawMiniSwitchChip(g, x, y, cW, cH, s, th, "中文标点", _host.Config.ChinesePunctuation, SettingsAction.ToggleChinesePunctuation, fNorm, true);
+        DrawMiniSwitchChip(g, x + cW + cGap, y, cW, cH, s, th, "全角字符", _host.Config.FullWidthMode, SettingsAction.ToggleFullWidth, fNorm, true);
+        DrawMiniSwitchChip(g, x + (cW + cGap) * 2, y, cW, cH, s, th, "繁体输出", _host.Config.TraditionalChinese, SettingsAction.ToggleTraditional, fNorm, true);
         y += cH + 10f * s;
 
         string updateLabel = _host.IsCheckingUpdate
             ? "正在处理软件更新..."
             : _host.AvailableAppVersion is { } version ? $"查看新版 v{version}" : "检查软件更新 (GitHub)";
-        DrawActionButton(g, x, y, 220f * s, 34f * s, s, updateLabel, true, SettingsAction.CheckAppUpdate, fBold);
+        DrawActionButton(g, x, y, 220f * s, 34f * s, s, th, updateLabel, true, SettingsAction.CheckAppUpdate, fBold);
         y += 44f * s;
 
-        DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 22f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "快捷键速查", fSec, th.TextPrimary, new RectF(x, y, w, 22f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 26f * s;
 
         var card = new RectF(x, y, w, 152f * s);
-        FillRoundedRect(g, Argb(220, 28, 34, 49), card.X, card.Y, card.Width, card.Height, 12f * s);
-        DrawRoundedRect(g, Argb(70, 100, 120, 155), 1f * s, card.X, card.Y, card.Width, card.Height, 12f * s);
+        FillRoundedRect(g, th.CardBg, card.X, card.Y, card.Width, card.Height, 12f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, card.X, card.Y, card.Width, card.Height, 12f * s);
 
         string[] shortcuts =
         [
@@ -591,23 +894,23 @@ internal sealed unsafe class SettingsWindow : IDisposable
             "Tab  →  一键接受 AI 幽灵字整句续写",
             "Ctrl + .  →  中/英标点   |   Shift + Space  →  半/全角",
             "Ctrl + Shift + F  →  简/繁切换   |   [ / ]  →  候选翻页",
-            "Ctrl + Alt + P  →  键盘提示   |   Ctrl + Alt + T  →  鼠标穿透"
+            "Ctrl + Alt + P  →  键盘提示   |   Ctrl + 滚轮 / 拖右下角  →  调大小"
         ];
         for (int i = 0; i < shortcuts.Length; i++)
         {
-            DrawText(g, shortcuts[i], fNorm, Argb(230, 210, 222, 240),
+            DrawText(g, shortcuts[i], fNorm, th.TextSecondary,
                 new RectF(card.X + 14f * s, card.Y + 10f * s + i * 27f * s, card.Width - 28f * s, 24f * s),
                 StringAlignmentNear, StringAlignmentCenter);
         }
     }
 
-    private void DrawAiTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub)
+    private void DrawAiTab(nint g, float x, float y, float w, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm, nint fSub)
     {
         var cfg = _host.Config;
         var st = _host.GetAiStatus();
         var assets = _host.GetAiAssetsStatus();
 
-        DrawText(g, "本地 AI 小模型预测（完全离线 · 零隐私外传）", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "本地 AI 小模型预测（完全离线 · 零隐私外传）", fSec, th.TextPrimary, new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 30f * s;
 
         // Status banner card
@@ -617,9 +920,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
             AiRuntimeStatus.Ready => Argb(255, 16, 185, 129),
             AiRuntimeStatus.Standby => Argb(255, 139, 92, 246),
             AiRuntimeStatus.Error => Argb(255, 239, 68, 68),
-            _ => Argb(255, 59, 130, 246)
+            _ => th.Accent
         };
-        FillRoundedRect(g, Argb(255, 27, 34, 52), x, y, w, cardH, 11f * s);
+        FillRoundedRect(g, th.CardBg, x, y, w, cardH, 11f * s);
         DrawRoundedRect(g, borderCol, 1.2f * s, x, y, w, cardH, 11f * s);
 
         string badgeTxt = st.IsModelLoaded ? "已加载" : (assets.HasRuntime && assets.HasModel ? "已就绪" : "未安装");
@@ -632,20 +935,20 @@ internal sealed unsafe class SettingsWindow : IDisposable
         string headline = _host.IsDownloadingAi
             ? (_host.AiDownloadStatusText ?? $"正在下载 ({_host.AiDownloadPercent}%)...")
             : (st.Status == AiRuntimeStatus.Error && !string.IsNullOrEmpty(st.LastError) ? st.LastError : st.StatusText);
-        DrawText(g, headline, fBold, Argb(255, 245, 248, 255), new RectF(x + 80f * s, y + 13f * s, w - 94f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, headline, fBold, th.TextPrimary, new RectF(x + 80f * s, y + 13f * s, w - 94f * s, 24f * s), StringAlignmentNear, StringAlignmentCenter);
 
         string rtInfo = assets.HasRuntime ? "llama.dll ✓" : "llama.dll 未装";
         string modelInfo = assets.HasModel
             ? $"{Path.GetFileName(assets.ModelPath)} ({assets.ModelSizeBytes / (1024.0 * 1024.0):F0} MB)"
             : "模型未下载 (推荐 Qwen2.5-0.5B Q4_K_M)";
         string statLine = $"{rtInfo}  ·  {modelInfo}  ·  重排 {st.RerankCount} 次 / 续写 {st.GhostAcceptedCount} 次";
-        DrawText(g, statLine, fSub, Argb(255, 148, 163, 184), new RectF(x + 14f * s, y + 44f * s, w - 28f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, statLine, fSub, th.TextMuted, new RectF(x + 14f * s, y + 44f * s, w - 28f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
 
         if (_host.IsDownloadingAi)
         {
             float barY = y + cardH - 6f * s;
             float barW = (w - 28f * s) * Math.Clamp(_host.AiDownloadPercent, 0, 100) / 100f;
-            FillRoundedRect(g, Argb(255, 42, 52, 74), x + 14f * s, barY, w - 28f * s, 4f * s, 2f * s);
+            FillRoundedRect(g, th.ToggleOffTrack, x + 14f * s, barY, w - 28f * s, 4f * s, 2f * s);
             if (barW > 2f)
                 FillRoundedRect(g, Argb(255, 139, 92, 246), x + 14f * s, barY, barW, 4f * s, 2f * s);
         }
@@ -653,29 +956,30 @@ internal sealed unsafe class SettingsWindow : IDisposable
         y += cardH + 12f * s;
 
         // Feature switches
-        y = DrawToggleRow(g, x, y, w, s, "启用本地 AI 预测引擎", "传统引擎保持 1ms 极速出字，小模型后台异步增强", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
+        y = DrawToggleRow(g, x, y, w, s, th, "启用本地 AI 预测引擎", "内置 3-gram 语法与个人自学习 1ms 出字，AI 仅作可选增强", cfg.AiEnabled, SettingsAction.ToggleAiEnabled, fBold, fSub);
         float subX = x + 12f * s;
         float subW = w - 12f * s;
-        y = DrawToggleRow(g, subX, y, subW, s, "语境语义重排 (Context Rerank)", "结合最近 60 字上下文，异步纠正同音词与专业术语排序", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fBold, fSub, enabled: cfg.AiEnabled);
-        y = DrawToggleRow(g, subX, y, subW, s, "Tab 幽灵字整句续写 (Ghost Text)", "打字停顿 ~280ms 后预测后续 5-15 字，按 Tab 一键上屏", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fBold, fSub, enabled: cfg.AiEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, th, "Tab 幽灵字整句续写 (Ghost Text)", "打字停顿预测后续完整短语（回车或句末自动结束不打扰）", cfg.AiGhostCompletionEnabled, SettingsAction.ToggleAiGhost, fBold, fSub, enabled: cfg.AiEnabled);
+        y = DrawToggleRow(g, subX, y, subW, s, th, "语境语义重排 (实验性，默认关)", "仅在极高把握时异步纠正同音错词，关闭可保持零跳变", cfg.AiContextRerankEnabled, SettingsAction.ToggleAiRerank, fBold, fSub, enabled: cfg.AiEnabled);
 
         y += 4f * s;
-        DrawText(g, "空闲自动卸载", fBold, Argb(235, 226, 232, 240), new RectF(x, y, 92f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, "空闲自动卸载", fBold, th.TextSecondary, new RectF(x, y, 92f * s, 28f * s), StringAlignmentNear, StringAlignmentCenter);
         float px = x + 98f * s;
         for (int i = 0; i < IdleUnloadItems.Length; i++)
         {
             bool cur = cfg.AiIdleUnloadMinutes == IdleUnloadItems[i].Minutes;
             var r = new RectF(px + i * 74f * s, y, 66f * s, 28f * s);
-            FillRoundedRect(g, cur ? Argb(235, 124, 58, 237) : Argb(210, 34, 41, 58), r.X, r.Y, r.Width, r.Height, 7f * s);
-            DrawText(g, IdleUnloadItems[i].Label, fNorm, Argb(255, 245, 250, 255), r, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, cur ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 7f * s);
+            DrawText(g, IdleUnloadItems[i].Label, fNorm, cur ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
             _hits.Add(new SettingsHit(r, SettingsAction.SetAiIdleUnload, IdleUnloadItems[i].Minutes));
         }
 
         if (st.IsModelLoaded)
         {
             var ulRect = new RectF(x + w - 96f * s, y, 96f * s, 28f * s);
-            FillRoundedRect(g, Argb(220, 52, 42, 68), ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
-            DrawText(g, "立即释放内存", fSub, Argb(255, 216, 180, 254), ulRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, th.CardBg, ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
+            DrawRoundedRect(g, th.CardBorder, 1f * s, ulRect.X, ulRect.Y, ulRect.Width, ulRect.Height, 7f * s);
+            DrawText(g, "立即释放内存", fSub, th.TextSecondary, ulRect, StringAlignmentCenter, StringAlignmentCenter);
             _hits.Add(new SettingsHit(ulRect, SettingsAction.UnloadAiModelNow));
         }
 
@@ -686,66 +990,62 @@ internal sealed unsafe class SettingsWindow : IDisposable
         string dlLabel = _host.IsDownloadingAi
             ? $"下载中 ({_host.AiDownloadPercent}%)..."
             : (assets.HasRuntime && assets.HasModel ? "重新检查 / 补齐 AI 组件" : "一键下载引擎 + Qwen2.5-0.5B");
-        DrawActionButton(g, x, y, bw, bh, s, dlLabel, true, SettingsAction.DownloadAiAssets, fBold);
-        DrawActionButton(g, x + bw + gap, y, bw, bh, s, "导入本地 .gguf 模型文件", false, SettingsAction.ImportLocalAiModel, fNorm);
+        DrawActionButton(g, x, y, bw, bh, s, th, dlLabel, true, SettingsAction.DownloadAiAssets, fBold);
+        DrawActionButton(g, x + bw + gap, y, bw, bh, s, th, "导入本地 .gguf 模型文件", false, SettingsAction.ImportLocalAiModel, fNorm);
     }
 
-    private float DrawToggleRow(nint g, float x, float y, float w, float s, string title, string sub, bool isOn, SettingsAction action, nint fBold, nint fSub, bool enabled = true)
+    private float DrawToggleRow(nint g, float x, float y, float w, float s, SettingsTheme th, string title, string sub, bool isOn, SettingsAction action, nint fBold, nint fSub, bool enabled = true)
     {
-        float h = 50f * s;
+        float h = 48f * s;
         var row = new RectF(x, y, w, h);
-        FillRoundedRect(g, enabled ? Argb(215, 28, 34, 49) : Argb(120, 24, 29, 42), row.X, row.Y, row.Width, row.Height, 10f * s);
+        FillRoundedRect(g, enabled ? th.CardBg : th.CardDisabledBg, row.X, row.Y, row.Width, row.Height, 10f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, row.X, row.Y, row.Width, row.Height, 10f * s);
 
-        DrawText(g, title, fBold, enabled ? Argb(250, 240, 245, 255) : Argb(120, 148, 163, 184), new RectF(x + 14f * s, y + 6f * s, w - 84f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-        DrawText(g, sub, fSub, enabled ? Argb(175, 148, 163, 184) : Argb(95, 120, 135, 155), new RectF(x + 14f * s, y + 26f * s, w - 84f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, title, fBold, enabled ? th.TextPrimary : th.TextDisabled, new RectF(x + 14f * s, y + 6f * s, w - 84f * s, 19f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, sub, fSub, enabled ? th.TextMuted : th.TextDisabled, new RectF(x + 14f * s, y + 25f * s, w - 84f * s, 17f * s), StringAlignmentNear, StringAlignmentCenter);
 
         float sw = 44f * s, sh = 24f * s;
         float sx = x + w - sw - 14f * s;
         float sy = y + (h - sh) / 2f;
-        uint trackColor = !enabled ? Argb(100, 60, 70, 88) : (isOn ? Argb(255, 16, 185, 129) : Argb(200, 71, 85, 105));
+        uint trackColor = !enabled ? th.ToggleDisabledTrack : (isOn ? th.ToggleOnTrack : th.ToggleOffTrack);
         FillRoundedRect(g, trackColor, sx, sy, sw, sh, sh / 2f);
         float knob = 18f * s;
         float kx = isOn ? sx + sw - knob - 3f * s : sx + 3f * s;
-        FillRoundedRect(g, enabled ? Argb(255, 255, 255, 255) : Argb(140, 200, 210, 225), kx, sy + 3f * s, knob, knob, knob / 2f);
+        FillRoundedRect(g, th.ToggleKnob, kx, sy + 3f * s, knob, knob, knob / 2f);
 
         if (enabled) _hits.Add(new SettingsHit(row, action));
-        return y + h + 8f * s;
+        return y + h + 7f * s;
     }
 
-    private static void DrawStatCard(nint g, float x, float y, float w, float h, float s, string value, string label, uint accent, nint fStat, nint fSub)
+    private static void DrawStatCard(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string value, string label, uint accent, nint fStat, nint fSub)
     {
-        FillRoundedRect(g, Argb(225, 28, 34, 49), x, y, w, h, 11f * s);
-        DrawRoundedRect(g, Argb(75, 100, 120, 155), 1f * s, x, y, w, h, 11f * s);
+        FillRoundedRect(g, th.CardBg, x, y, w, h, 11f * s);
+        DrawRoundedRect(g, th.CardBorder, 1f * s, x, y, w, h, 11f * s);
         DrawText(g, value, fStat, accent, new RectF(x, y + 12f * s, w, 30f * s), StringAlignmentCenter, StringAlignmentCenter);
-        DrawText(g, label, fSub, Argb(190, 180, 195, 215), new RectF(x, y + 46f * s, w, 20f * s), StringAlignmentCenter, StringAlignmentCenter);
+        DrawText(g, label, fSub, th.TextMuted, new RectF(x, y + 46f * s, w, 20f * s), StringAlignmentCenter, StringAlignmentCenter);
     }
 
-    private void DrawModalOverlay(nint g, int w, int h, float s, nint fSec, nint fBold, nint fNorm)
+    private void DrawModalOverlay(nint g, int w, int h, float s, SettingsTheme th, nint fSec, nint fBold, nint fNorm)
     {
-        // Intercept all clicks while modal is open
         _hits.Clear();
-
-        // Dimmed backdrop
-        FillRoundedRect(g, Argb(175, 8, 11, 18), 0, 0, w, h, 0);
+        FillRoundedRect(g, th.ModalBackdrop, 0, 0, w, h, 0);
 
         float mw = 420f * s;
         float mh = 220f * s;
         float mx = (w - mw) / 2f;
         float my = (h - mh) / 2f;
 
-        FillRoundedRect(g, Argb(255, 26, 33, 49), mx, my, mw, mh, 14f * s);
-        uint borderCol = _dialogIsError ? Argb(255, 239, 68, 68) : Argb(255, 59, 130, 246);
+        FillRoundedRect(g, th.ModalBg, mx, my, mw, mh, 14f * s);
+        uint borderCol = _dialogIsError ? Argb(255, 239, 68, 68) : th.AccentBorder;
         DrawRoundedRect(g, borderCol, 1.4f * s, mx, my, mw, mh, 14f * s);
 
-        // Title bar
-        DrawText(g, _dialogTitle ?? "", fSec, Argb(255, 248, 250, 252),
+        DrawText(g, _dialogTitle ?? "", fSec, th.TextPrimary,
             new RectF(mx + 22f * s, my + 18f * s, mw - 44f * s, 26f * s), StringAlignmentNear, StringAlignmentCenter);
 
-        // Body text (multi-line wrapped)
         if (!string.IsNullOrEmpty(_dialogBody))
         {
-            GdipCreateSolidFill(Argb(255, 203, 213, 225), out nint brush);
-            GdipCreateStringFormat(0, 0, out nint fmt); // allow wrap
+            GdipCreateSolidFill(th.TextSecondary, out nint brush);
+            GdipCreateStringFormat(0, 0, out nint fmt);
             GdipSetStringFormatAlign(fmt, StringAlignmentNear);
             GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
             var bodyRect = new RectF(mx + 22f * s, my + 54f * s, mw - 44f * s, mh - 114f * s);
@@ -754,35 +1054,96 @@ internal sealed unsafe class SettingsWindow : IDisposable
             GdipDeleteBrush(brush);
         }
 
-        // Bottom buttons
         float btnH = 34f * s;
         float btnY = my + mh - btnH - 18f * s;
         if (!string.IsNullOrEmpty(_dialogPrimaryLabel))
         {
             float pW = 128f * s;
             var pRect = new RectF(mx + mw - pW - 22f * s, btnY, pW, btnH);
-            FillRoundedRect(g, _dialogIsError ? Argb(255, 220, 38, 38) : Argb(255, 37, 99, 235), pRect.X, pRect.Y, pRect.Width, pRect.Height, 8f * s);
-            DrawText(g, _dialogPrimaryLabel, fBold, Argb(255, 255, 255, 255), pRect, StringAlignmentCenter, StringAlignmentCenter);
+            FillRoundedRect(g, _dialogIsError ? Argb(255, 220, 38, 38) : th.Accent, pRect.X, pRect.Y, pRect.Width, pRect.Height, 8f * s);
+            DrawText(g, _dialogPrimaryLabel, fBold, _dialogIsError ? Argb(255, 255, 255, 255) : th.AccentText, pRect, StringAlignmentCenter, StringAlignmentCenter);
             _hits.Add(new SettingsHit(pRect, SettingsAction.DialogPrimary));
 
             if (!string.IsNullOrEmpty(_dialogSecondaryLabel))
             {
                 float sW = 92f * s;
                 var sRect = new RectF(pRect.X - sW - 10f * s, btnY, sW, btnH);
-                FillRoundedRect(g, Argb(255, 42, 51, 72), sRect.X, sRect.Y, sRect.Width, sRect.Height, 8f * s);
-                DrawText(g, _dialogSecondaryLabel, fNorm, Argb(255, 215, 226, 244), sRect, StringAlignmentCenter, StringAlignmentCenter);
+                FillRoundedRect(g, th.ModalSecondaryBtnBg, sRect.X, sRect.Y, sRect.Width, sRect.Height, 8f * s);
+                DrawText(g, _dialogSecondaryLabel, fNorm, th.TextPrimary, sRect, StringAlignmentCenter, StringAlignmentCenter);
                 _hits.Add(new SettingsHit(sRect, SettingsAction.DialogDismiss));
             }
         }
     }
 
-    private void DrawActionButton(nint g, float x, float y, float w, float h, float s, string text, bool primary, SettingsAction action, nint font)
+    private void DrawActionButton(nint g, float x, float y, float w, float h, float s, SettingsTheme th, string text, bool primary, SettingsAction action, nint font)
     {
         var r = new RectF(x, y, w, h);
-        FillRoundedRect(g, primary ? Argb(245, 37, 99, 235) : Argb(220, 36, 44, 64), r.X, r.Y, r.Width, r.Height, 9f * s);
-        DrawRoundedRect(g, primary ? Argb(230, 147, 197, 253) : Argb(90, 115, 138, 175), 1f * s, r.X, r.Y, r.Width, r.Height, 9f * s);
-        DrawText(g, text, font, Argb(255, 245, 250, 255), r, StringAlignmentCenter, StringAlignmentCenter);
+        FillRoundedRect(g, primary ? th.Accent : th.CardBg, r.X, r.Y, r.Width, r.Height, 9f * s);
+        DrawRoundedRect(g, primary ? th.AccentBorder : th.CardBorder, 1f * s, r.X, r.Y, r.Width, r.Height, 9f * s);
+        DrawText(g, text, font, primary ? th.AccentText : th.TextPrimary, r, StringAlignmentCenter, StringAlignmentCenter);
         _hits.Add(new SettingsHit(r, action));
+    }
+
+    private void ApplySliderAtClientX(SettingsAction slider, RectF rect, float clientX, bool save)
+    {
+        float pad = 6f * (_dpi / 96f);
+        float trackLeft = rect.X + pad;
+        float trackW = MathF.Max(1f, rect.Width - pad * 2f);
+        float t = Math.Clamp((clientX - trackLeft) / trackW, 0f, 1f);
+
+        switch (slider)
+        {
+            case SettingsAction.SliderHudScale:
+            {
+                int pct = Math.Clamp(60 + (int)MathF.Round(t * 100f), 60, 160);
+                _host.SetScaleFromSettings(pct, save);
+                break;
+            }
+            case SettingsAction.SliderHudOpacity:
+            {
+                byte alpha = (byte)Math.Clamp(75 + (int)MathF.Round(t * 180f), 75, 255);
+                _host.SetOpacityFromSettings(alpha, save);
+                break;
+            }
+            case SettingsAction.SliderCandScale:
+            {
+                int pct = Math.Clamp(75 + (int)MathF.Round(t * 85f), 75, 160);
+                _host.SetCandidateScaleFromSettings(pct, save);
+                break;
+            }
+            case SettingsAction.SliderCandOpacity:
+            {
+                byte alpha = (byte)Math.Clamp(120 + (int)MathF.Round(t * 135f), 120, 255);
+                _host.SetCandidateOpacityFromSettings(alpha, save);
+                break;
+            }
+        }
+        Redraw();
+    }
+
+    private void OpenCustomColorPicker(string targetKey)
+    {
+        var cfg = _host.Config;
+        var candTheme = ThemeEngine.ResolveCandidateTheme(cfg);
+        var hudTheme = ThemeEngine.ResolveHudTheme(cfg);
+
+        RgbColor init = targetKey switch
+        {
+            "candBg" => candTheme.BaseBg,
+            "candText" => candTheme.BaseText,
+            "candAccent" => candTheme.BaseAccent,
+            "hudBg" => hudTheme.BaseBg,
+            "hudKey" => hudTheme.BaseKey,
+            "hudAccent" => hudTheme.BaseAccent,
+            _ => new RgbColor(49, 122, 238)
+        };
+
+        if (PickColorDialog(_hwnd, init.R, init.G, init.B, out byte r, out byte g, out byte b))
+        {
+            string hex = new RgbColor(r, g, b).ToHex();
+            _host.SetCustomColorFromSettings(targetKey, hex);
+            Redraw();
+        }
     }
 
     private nint HandleWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
@@ -794,6 +1155,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case WM_PAINT:
                 PaintWindow(hwnd);
                 return 0;
+            case WM_SETTINGCHANGE:
+                SyncSystemThemeAndRedraw();
+                return 0;
             case WM_LBUTTONDOWN:
             {
                 int cx = GET_X_LPARAM(lParam);
@@ -801,6 +1165,15 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 foreach (var hit in _hits)
                 {
                     if (!hit.Contains(cx, cy)) continue;
+                    if (hit.Action is SettingsAction.SliderHudScale or SettingsAction.SliderHudOpacity
+                        or SettingsAction.SliderCandScale or SettingsAction.SliderCandOpacity)
+                    {
+                        _activeSlider = hit.Action;
+                        _activeSliderRect = hit.Bounds;
+                        SetCapture(hwnd);
+                        ApplySliderAtClientX(_activeSlider, _activeSliderRect, cx, save: false);
+                        return 0;
+                    }
                     ExecuteHit(hit);
                     return 0;
                 }
@@ -814,7 +1187,12 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 return 0;
             }
             case WM_MOUSEMOVE:
-                if (_dragging && GetCursorPos(out var ptM))
+                if (_activeSlider != SettingsAction.None)
+                {
+                    int cx = GET_X_LPARAM(lParam);
+                    ApplySliderAtClientX(_activeSlider, _activeSliderRect, cx, save: false);
+                }
+                else if (_dragging && GetCursorPos(out var ptM))
                 {
                     _winX = ptM.X - _dragOffX;
                     _winY = ptM.Y - _dragOffY;
@@ -822,7 +1200,18 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 }
                 return 0;
             case WM_LBUTTONUP:
-                if (_dragging) { _dragging = false; ReleaseCapture(); }
+                if (_activeSlider != SettingsAction.None)
+                {
+                    int cx = GET_X_LPARAM(lParam);
+                    ApplySliderAtClientX(_activeSlider, _activeSliderRect, cx, save: true);
+                    _activeSlider = SettingsAction.None;
+                    ReleaseCapture();
+                }
+                else if (_dragging)
+                {
+                    _dragging = false;
+                    ReleaseCapture();
+                }
                 return 0;
             case WM_SETCURSOR:
                 if (GetCursorPos(out var ptC) && ScreenToClient(hwnd, ref ptC))
@@ -867,6 +1256,15 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleLiveHighlight: _host.ToggleLiveHighlightFromSettings(); break;
             case SettingsAction.SetOpacity: _host.SetOpacityFromSettings((byte)hit.IntVal); break;
             case SettingsAction.SetScale: _host.SetScaleFromSettings(hit.IntVal); break;
+            case SettingsAction.StepScale: _host.SetScaleFromSettings(_host.Config.ScalePercent + hit.IntVal); break;
+            case SettingsAction.SetCandidateScale: _host.SetCandidateScaleFromSettings(hit.IntVal); break;
+            case SettingsAction.StepCandidateScale: _host.SetCandidateScaleFromSettings(_host.Config.CandidateScalePercent + hit.IntVal); break;
+            case SettingsAction.SetCandidateOpacity: _host.SetCandidateOpacityFromSettings((byte)hit.IntVal); break;
+            case SettingsAction.SetThemeMode: _host.SetThemeModeFromSettings((ThemeMode)hit.IntVal); return;
+            case SettingsAction.SetThemePreset when hit.StrVal is not null: _host.SetThemePresetFromSettings(hit.StrVal); return;
+            case SettingsAction.SetCornerStyle: _host.SetCornerStyleFromSettings((CornerStyle)hit.IntVal); break;
+            case SettingsAction.PickCustomColor when hit.StrVal is not null: OpenCustomColorPicker(hit.StrVal); return;
+            case SettingsAction.ResetCustomColors: _host.ResetCustomColorsFromSettings(); break;
             case SettingsAction.ToggleAutoUpdate: _host.ToggleAutoUpdateFromSettings(); break;
             case SettingsAction.UpdateDictNow: _host.TriggerDictUpdateFromSettings(); break;
             case SettingsAction.ImportDict: _host.ShowImportDictFromSettings(); break;

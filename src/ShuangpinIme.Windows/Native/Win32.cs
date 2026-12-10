@@ -19,6 +19,7 @@ internal static unsafe partial class Win32
     public const uint WM_PAINT = 0x000F;
     public const uint WM_CLOSE = 0x0010;
     public const uint WM_ERASEBKGND = 0x0014;
+    public const uint WM_SETTINGCHANGE = 0x001A;
     public const uint WM_SETCURSOR = 0x0020;
     public const uint WM_MOUSEACTIVATE = 0x0021;
     public const uint WM_DPICHANGED = 0x02E0;
@@ -109,6 +110,7 @@ internal static unsafe partial class Win32
     public const uint MB_ICONERROR = 0x00000010;
 
     public const int IDC_ARROW = 32512;
+    public const int IDC_SIZENWSE = 32642;
     public const int IDC_HAND = 32649;
     public const int IDI_APPLICATION = 32512;
 
@@ -604,10 +606,63 @@ internal static unsafe partial class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetSaveFileNameW(OPENFILENAMEW* lpofn);
 
+    public const uint CC_RGBINIT = 0x00000001;
+    public const uint CC_FULLOPEN = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CHOOSECOLORW
+    {
+        public uint lStructSize;
+        public nint hwndOwner;
+        public nint hInstance;
+        public uint rgbResult;
+        public uint* lpCustColors;
+        public uint Flags;
+        public nint lCustData;
+        public nint lpfnHook;
+        public char* lpTemplateName;
+    }
+
+    [LibraryImport("comdlg32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ChooseColorW(CHOOSECOLORW* lpcc);
+
+    private static readonly uint[] _customColorPalette =
+    [
+        0x00EB6325, 0x0081B910, 0x000B9EF5, 0x009948EC,
+        0x00F65C8B, 0x00E9A50E, 0x00261A16, 0x00FAF8F5,
+        0x00362922, 0x00F0E8E2, 0x00524034, 0x00E2D8CE,
+        0x00786050, 0x00D4C8BE, 0x00FFFFFF, 0x0018181B
+    ];
+
+    public static bool PickColorDialog(nint hwndOwner, byte initR, byte initG, byte initB, out byte outR, out byte outG, out byte outB)
+    {
+        outR = initR; outG = initG; outB = initB;
+        uint initColorRef = (uint)(initR | (initG << 8) | (initB << 16));
+        fixed (uint* pCust = _customColorPalette)
+        {
+            var cc = new CHOOSECOLORW
+            {
+                lStructSize = (uint)sizeof(CHOOSECOLORW),
+                hwndOwner = hwndOwner,
+                rgbResult = initColorRef,
+                lpCustColors = pCust,
+                Flags = CC_RGBINIT | CC_FULLOPEN
+            };
+            if (!ChooseColorW(&cc))
+                return false;
+            outR = (byte)(cc.rgbResult & 0xFF);
+            outG = (byte)((cc.rgbResult >> 8) & 0xFF);
+            outB = (byte)((cc.rgbResult >> 16) & 0xFF);
+            return true;
+        }
+    }
+
     public static readonly nint HKEY_CURRENT_USER = unchecked((nint)0x80000001);
     public const uint KEY_READ = 0x20019;
     public const uint KEY_SET_VALUE = 0x0002;
     public const uint REG_SZ = 1;
+    public const uint REG_DWORD = 4;
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial int RegOpenKeyExW(nint hKey, string lpSubKey, uint ulOptions, uint samDesired, out nint phkResult);
@@ -626,6 +681,49 @@ internal static unsafe partial class Win32
 
     private const string RunRegSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartValueName = "XiaoShuangIme";
+    private const string PersonalizeRegSubKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    private const string DwmRegSubKey = @"Software\Microsoft\Windows\DWM";
+
+    public static bool IsSystemLightTheme()
+    {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, PersonalizeRegSubKey, 0, KEY_READ, out nint hKey) != 0)
+            return false;
+        try
+        {
+            uint val = 0;
+            uint size = sizeof(uint);
+            if (RegQueryValueExW(hKey, "AppsUseLightTheme", 0, out uint type, (nint)(&val), ref size) == 0 && type == REG_DWORD)
+                return val != 0;
+            return false;
+        }
+        finally
+        {
+            RegCloseKey(hKey);
+        }
+    }
+
+    public static (byte R, byte G, byte B)? GetSystemAccentColor()
+    {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, DwmRegSubKey, 0, KEY_READ, out nint hKey) != 0)
+            return null;
+        try
+        {
+            uint abgr = 0;
+            uint size = sizeof(uint);
+            if (RegQueryValueExW(hKey, "AccentColor", 0, out uint type, (nint)(&abgr), ref size) == 0 && type == REG_DWORD)
+            {
+                byte r = (byte)(abgr & 0xFF);
+                byte g = (byte)((abgr >> 8) & 0xFF);
+                byte b = (byte)((abgr >> 16) & 0xFF);
+                return (r, g, b);
+            }
+            return null;
+        }
+        finally
+        {
+            RegCloseKey(hKey);
+        }
+    }
 
     public static bool IsAutoStartEnabled()
     {

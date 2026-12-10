@@ -166,8 +166,8 @@ public sealed class ImeEngine
 
         if (_isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length)
         {
-            // Automatic phrase learning: if user assembled a multi-part phrase (2..6 chars), learn it!
-            if (_pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 6 &&
+            // Automatic phrase learning: if user assembled a multi-part phrase (2..8 chars), learn it!
+            if (_pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 8 &&
                 _pendingPhraseText != committed && !string.IsNullOrWhiteSpace(_pendingPhrasePinyin))
             {
                 Lexicon.RecordCommit(_pendingPhraseText, _pendingPhrasePinyin, null, boostWeight: 3);
@@ -759,25 +759,36 @@ public sealed class ImeEngine
                 }
                 else if (span <= 4)
                 {
-                    // Multi-token span containing initials or trailing partial (e.g. "z m" -> 怎么, "tian q" -> 天气, "z m yang" -> 怎么样)
-                    if (span == 2 && PinyinTable.ValidSyllables.Contains(syllables[i]))
+                    // Multi-token span containing initials or trailing partial (e.g. "z m" -> 怎么, "zhi lei d" -> 之类的, "jin tian tian q" -> 今天天气)
+                    bool prefixSyllablesComplete = true;
+                    for (int k = 0; k < span - 1; k++)
                     {
-                        // Full + partial prefix (e.g. "tian q" -> 天气)
-                        string pref = $"{syllables[i]} {syllables[i + 1]}";
+                        if (!PinyinTable.ValidSyllables.Contains(syllables[i + k]))
+                        {
+                            prefixSyllablesComplete = false;
+                            break;
+                        }
+                    }
+
+                    if (prefixSyllablesComplete)
+                    {
+                        // Exact prefix match for complete syllables + trailing partial (e.g. "zhi lei d" -> 之类的)
+                        string pref = string.Join(' ', syllables, i, span);
                         topMatches = Lexicon.LookupPrefix(pref, 80)
-                            .Where(x => x.Entry.Text.Length == 2)
+                            .Where(x => x.Entry.Text.Length == span)
                             .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
                             .Take(2)
                             .Select(x => x.Entry)
                             .ToList();
-                        partialPenalty = 4.0;
+                        partialPenalty = 3.0;
                     }
                     else
                     {
                         topMatches = [];
                     }
 
-                    if (topMatches.Count == 0)
+                    // Only fall back to initials-only lookup when syllables are actually short initials (avoid turning "zhi lei d" into "z l d" -> 在伦敦!)
+                    if (topMatches.Count == 0 && !prefixSyllablesComplete)
                     {
                         var initChars = new char[span * 2 - 1];
                         for (int k = 0; k < span; k++)
