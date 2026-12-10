@@ -355,6 +355,16 @@ public static class SchemeCatalog
             {
                 var scheme = LoadFromFile(file);
                 if (scheme is null) continue;
+
+                // Skip bundled example templates (e.g. sogou_example.json) that duplicate an existing built-in scheme
+                bool isExampleTemplate = Path.GetFileNameWithoutExtension(file).EndsWith("_example", StringComparison.OrdinalIgnoreCase);
+                if (isExampleTemplate && list.Any(s =>
+                    s.Id.Equals(scheme.Id, StringComparison.OrdinalIgnoreCase) ||
+                    s.Name.Equals(scheme.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
                 if (list.Any(s => s.Id.Equals(scheme.Id, StringComparison.OrdinalIgnoreCase)))
                     scheme.Id = $"{scheme.Id}_{Path.GetFileNameWithoutExtension(file)}";
                 list.Add(scheme);

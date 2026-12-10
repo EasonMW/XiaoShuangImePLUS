@@ -31,8 +31,8 @@ internal sealed unsafe class CandidateRenderer : IDisposable
 
         if (ghostOnly)
         {
-            float ghostW = 86f + EstimateTextWidth(state.GhostText!, 14.5f) + 88f;
-            float logicalGW = Math.Clamp(ghostW, 240f, 760f);
+            float ghostW = 86f + EstimateTextWidth(state.GhostText!, 14.5f) + 122f;
+            float logicalGW = Math.Clamp(ghostW, 270f, 760f);
             return ((int)MathF.Round(logicalGW * s), (int)MathF.Round(42f * s));
         }
 
@@ -294,12 +294,12 @@ internal sealed unsafe class CandidateRenderer : IDisposable
         FillRoundedRect(g, Argb(235, 124, 58, 237), pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height, 5f * s);
         DrawText(g, "Tab 续写", fontBadge, Argb(255, 255, 255, 255), pillRect, StringAlignmentCenter, StringAlignmentCenter);
 
-        float hintW = 66f * s;
+        float hintW = 104f * s;
         var textRect = new RectF(pillRect.X + pillW + 8f * s, y, Math.Max(40f * s, w - pillW - hintW - 18f * s), h);
         DrawText(g, ghostText, fontGhost, Argb(245, 224, 215, 255), textRect, StringAlignmentNear, StringAlignmentCenter);
 
         var hintRect = new RectF(x + w - hintW - 4f * s, y, hintW, h);
-        DrawText(g, "Tab 上屏", fontBadge, Argb(190, 196, 181, 253), hintRect, StringAlignmentFar, StringAlignmentCenter);
+        DrawText(g, "Tab 上屏 · Esc 关", fontBadge, Argb(190, 196, 181, 253), hintRect, StringAlignmentFar, StringAlignmentCenter);
 
         _ghostHit = stripRect;
     }
