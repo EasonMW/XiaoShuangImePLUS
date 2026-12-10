@@ -310,6 +310,21 @@ if (Directory.Exists(dictsDir))
     var stZld = bigEng.GetViewState();
     Assert(stZld.Candidates.Count > 0 && stZld.Candidates[0].Text == "之类的" && !stZld.Candidates.Any(c => c.Text == "在伦敦"),
         "半输入精确前缀补全：zhileid -> 之类的（绝不误出在伦敦）", string.Join(",", stZld.Candidates.Select(c => c.Text)));
+
+    bigEng.Clear(); foreach (char c in "shucaiy") bigEng.ProcessChar(c);
+    var stScy = bigEng.GetViewState();
+    Assert(stScy.Candidates.Count >= 3 && stScy.Candidates.Take(3).All(c => c.Text.Length == 3) && !stScy.Candidates.Take(3).Any(c => c.Text == "社会成员"),
+        "三音节全拼不被强拆为四字词：shucaiy 前3候选均为3字词", string.Join(",", stScy.Candidates.Select(c => c.Text)));
+
+    // Post-commit backspace rollback learning test
+    using var rollbackLex = new LexiconStore();
+    var rollbackEng = new ImeEngine(rollbackLex, xiaohe) { InputMode = InputMode.QuanpinOnly };
+    foreach (char c in "zhongguo") rollbackEng.ProcessChar(c);
+    int beforeLearn = rollbackLex.UserLearnedCount;
+    rollbackEng.SelectCandidate(0);
+    Assert(rollbackLex.UserLearnedCount > beforeLearn, "正常选词后记录用户自学习");
+    Assert(rollbackEng.NotifyPostCommitBackspace() && rollbackLex.UserLearnedCount == beforeLearn,
+        "上屏后立刻按退格删字自动撤销误学习权重");
     TypeAndCheck(bigEng, "wmjttqbc", "我们今天天气不错", "纯简拼长句：wmjttqbc -> 我们今天天气不错");
 
     // Test odd-key Shuangpin live completion

@@ -17,6 +17,7 @@ public sealed class ImeEngine
     private string _rawInput = "";
     private string? _prev2CommittedWord;
     private string? _lastCommittedWord;
+    private (string Word, string Pinyin, string? Prev, string? Prev2, int Boost)? _lastCommitLearning;
     private string _pendingPhraseText = "";
     private string _pendingPhrasePinyin = "";
     private List<CandidateItem> _allCandidates = [];
@@ -58,6 +59,15 @@ public sealed class ImeEngine
         Clear();
         _prev2CommittedWord = null;
         _lastCommittedWord = null;
+        _lastCommitLearning = null;
+    }
+
+    public bool NotifyPostCommitBackspace()
+    {
+        if (_lastCommitLearning is not { } last) return false;
+        _lastCommitLearning = null;
+        Lexicon.RevertCommitLearning(last.Word, last.Pinyin, last.Prev, last.Boost, last.Prev2);
+        return true;
     }
 
     public void DismissAssociation()
@@ -76,6 +86,7 @@ public sealed class ImeEngine
         _isAssociationMode = false;
         _ghostText = null;
         _isAiReranked = false;
+        _lastCommitLearning = null;
         _rawInput += char.ToLowerInvariant(ch);
         _pageIndex = 0;
         _highlightIndex = 0;
@@ -156,6 +167,7 @@ public sealed class ImeEngine
         // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
         int boost = globalIdx > 0 ? 3 : 1;
         Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost, _prev2CommittedWord);
+        _lastCommitLearning = (committed, chosen.PinyinDisplay, _lastCommittedWord, _prev2CommittedWord, boost);
         _prev2CommittedWord = _lastCommittedWord;
         _lastCommittedWord = committed;
 
@@ -417,12 +429,15 @@ public sealed class ImeEngine
         if (runQuanpin)
         {
             var qpSegs = PinyinTable.SegmentFullPinyin(_rawInput);
-            int minQpSyllables = qpSegs.Count > 0 ? qpSegs.Min(s => s.Syllables.Length) : 0;
+            int minQpTokens = qpSegs.Count > 0
+                ? qpSegs.Min(s => s.Syllables.Length + (string.IsNullOrEmpty(s.TrailingPartial) ? 0 : 1))
+                : 0;
             foreach (var seg in qpSegs)
             {
-                // Prefer minimal-syllable full-pinyin segmentation (e.g. "tian" over "ti'an")
+                // Strongly prefer minimal-syllable full-pinyin segmentation (e.g. "shu'cai'y" over "s'hu'cai'y" or "shu'c'ai'y")
+                int totalTokens = seg.Syllables.Length + (string.IsNullOrEmpty(seg.TrailingPartial) ? 0 : 1);
                 double fullBonus = seg.TrailingPartial is null && seg.Syllables.All(s => s.Length >= 2) ? 10.0 : 0.0;
-                fullBonus -= (seg.Syllables.Length - minQpSyllables) * 18.0;
+                fullBonus -= (totalTokens - minQpTokens) * 42.0;
                 var items = DecodeSegmentation(seg, _rawInput.Length, fullBonus, out double topScore);
                 if (items.Count > 0 && topScore > bestPreeditScore)
                 {

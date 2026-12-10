@@ -1667,6 +1667,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         {
             if (kb.vkCode == VK_BACK)
             {
+                _engine.NotifyPostCommitBackspace();
                 _aiService.RecordBackspace();
                 return CallNextHookEx(_hHook, nCode, wParam, lParam);
             }

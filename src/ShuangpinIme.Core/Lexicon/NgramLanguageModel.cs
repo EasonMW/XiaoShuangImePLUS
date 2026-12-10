@@ -101,6 +101,34 @@ public sealed class NgramLanguageModel : IDisposable
         }
     }
 
+    public void RevertUserTransition(string? prev2, string? prev1, string curr, int weight = 1)
+    {
+        if (string.IsNullOrWhiteSpace(curr) || string.IsNullOrWhiteSpace(prev1)) return;
+
+        lock (_sync)
+        {
+            if (_userBigrams.TryGetValue(prev1, out var inner) && inner.TryGetValue(curr, out int cur))
+            {
+                int next = cur - Math.Max(1, weight);
+                if (next <= 0) inner.Remove(curr);
+                else inner[curr] = next;
+                if (inner.Count == 0) _userBigrams.Remove(prev1);
+            }
+
+            if (!string.IsNullOrWhiteSpace(prev2))
+            {
+                string triCtx = $"{prev2}\t{prev1}";
+                if (_userTrigrams.TryGetValue(triCtx, out var triInner) && triInner.TryGetValue(curr, out int tCur))
+                {
+                    int next = tCur - Math.Max(1, weight);
+                    if (next <= 0) triInner.Remove(curr);
+                    else triInner[curr] = next;
+                    if (triInner.Count == 0) _userTrigrams.Remove(triCtx);
+                }
+            }
+        }
+    }
+
     public void LoadUserTransitions(
         Dictionary<string, Dictionary<string, int>>? bigrams,
         Dictionary<string, Dictionary<string, int>>? trigrams)

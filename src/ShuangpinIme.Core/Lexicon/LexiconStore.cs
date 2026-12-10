@@ -426,6 +426,42 @@ public sealed class LexiconStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Reverts a mistakenly learned commit when the user immediately presses Backspace after committing.
+    /// Prevents wrong candidates from gaining frequency weight.
+    /// </summary>
+    public void RevertCommitLearning(string word, string pinyinKey, string? prevWord, int boostWeight = 1, string? prev2Word = null)
+    {
+        if (string.IsNullOrWhiteSpace(word)) return;
+        int w = Math.Max(1, boostWeight);
+
+        if (!string.IsNullOrWhiteSpace(pinyinKey))
+        {
+            string normPy = NormalizePinyinKey(pinyinKey);
+            string uKey = $"{word}|{normPy}";
+            if (_userEntries.TryGetValue(uKey, out var ue))
+            {
+                ue.Frequency -= w;
+                if (ue.Frequency <= 0)
+                    _userEntries.Remove(uKey);
+                UnsavedLearningOps++;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(prevWord) && prevWord != word)
+        {
+            if (_userBigrams.TryGetValue(prevWord, out var inner) && inner.TryGetValue(word, out int c))
+            {
+                int next = c - w;
+                if (next <= 0) inner.Remove(word);
+                else inner[word] = next;
+                if (inner.Count == 0) _userBigrams.Remove(prevWord);
+            }
+            NgramModel.RevertUserTransition(prev2Word, prevWord, word, w);
+            UnsavedLearningOps++;
+        }
+    }
+
     public void LoadUserDict(string userDictPath)
     {
         if (!File.Exists(userDictPath)) return;
