@@ -31,7 +31,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             // Generous width estimate; exact GDI+ measurement is used during drawing
             float textW = EstimateTextWidth(c.Text, 16.0f) + 12f;
             float shapeW = (showShape && !string.IsNullOrEmpty(c.ShapeCode) && c.Text.Length == 1) ? 28f : 0f;
-            float badgeW = c.SourceTag == "常用" ? 34f : 0f;
+            float badgeW = c.SourceTag is "常用" or "符号" ? 34f : 0f;
             itemsW += 24f + textW + shapeW + badgeW + 14f;
         }
         float preeditW = 155f + EstimateTextWidth(state.PreeditDisplay, 14.0f) + 16f;
@@ -138,7 +138,7 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             uint preeditColor = state.IsAssociationMode ? theme.PreeditAssoc : theme.Preedit;
             DrawText(g, state.PreeditDisplay, fontPreedit, preeditColor, preeditRect, StringAlignmentNear, StringAlignmentCenter);
 
-            int totalPages = Math.Max(1, (state.TotalCandidates + state.PageSize - 1) / state.PageSize);
+            int totalPages = Math.Max(1, state.TotalPages);
             bool hasPrev = state.PageIndex > 0;
             bool hasNext = state.PageIndex + 1 < totalPages;
             string modeLabel = state.InputMode switch
@@ -188,13 +188,13 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 var c = state.Candidates[i];
                 bool isHl = i == state.HighlightIndex && !state.IsAssociationMode;
                 bool showShape = showShapeSetting && !string.IsNullOrEmpty(c.ShapeCode) && c.Text.Length == 1;
-                bool showHabitBadge = c.SourceTag == "常用";
+                bool showBadge = c.SourceTag is "常用" or "符号";
 
                 nint useFont = isHl ? fontCandBold : fontCand;
                 float measuredTextW = MeasureTextWidth(g, c.Text, useFont) + 4f * s;
                 float idxW = 20f * s;
                 float shapeW = showShape ? (MeasureTextWidth(g, c.ShapeCode!, fontShape) + 4f * s) : 0f;
-                float badgeW = showHabitBadge ? 34f * s : 0f;
+                float badgeW = showBadge ? 34f * s : 0f;
                 float itemW = 6f * s + idxW + measuredTextW + shapeW + badgeW + 6f * s;
 
                 if (curX + itemW > width - padX + 4f * s && i > 0) break;
@@ -221,11 +221,11 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                     DrawText(g, c.ShapeCode!, fontShape, shColor, shRect, StringAlignmentNear, StringAlignmentCenter);
                 }
 
-                if (showHabitBadge)
+                if (showBadge)
                 {
                     var badgeRect = new RectF(curX + 5f * s + idxW + measuredTextW + shapeW, rowY + 7f * s, 32f * s, 16f * s);
                     FillRoundedRect(g, theme.PageBtnBg, badgeRect.X, badgeRect.Y, badgeRect.Width, badgeRect.Height, 4f * s);
-                    DrawText(g, "常用", fontShape, theme.PageBtnFg, badgeRect, StringAlignmentCenter, StringAlignmentCenter);
+                    DrawText(g, c.SourceTag, fontShape, theme.PageBtnFg, badgeRect, StringAlignmentCenter, StringAlignmentCenter);
                 }
 
                 _candidateHits.Add((itemRect, i));

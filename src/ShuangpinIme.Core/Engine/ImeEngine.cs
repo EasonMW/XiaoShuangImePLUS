@@ -1,6 +1,7 @@
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Pinyin;
+using ShuangpinIme.Core.Text;
 
 namespace ShuangpinIme.Core.Engine;
 
@@ -13,6 +14,19 @@ public sealed partial class ImeEngine
     public bool IsChineseMode { get; set; } = true;
     public bool LearnFromCommits { get; set; } = true;
     public bool TraditionalChinese { get; set; } = false;
+    public bool SymbolCandidatesEnabled
+    {
+        get => _symbolCandidatesEnabled;
+        set
+        {
+            if (_symbolCandidatesEnabled == value) return;
+            _symbolCandidatesEnabled = value;
+            if (!HasActiveComposition) return;
+            _pageIndex = 0;
+            _highlightIndex = 0;
+            RebuildCandidates();
+        }
+    }
     public Func<string, string>? TraditionalConverter { get; set; }
 
     private string _rawInput = "";
@@ -21,6 +35,8 @@ public sealed partial class ImeEngine
     private string _pendingPhraseText = "";
     private string _pendingPhrasePinyin = "";
     private List<CandidateItem> _allCandidates = [];
+    private bool _symbolCandidatesEnabled = true;
+    private int? _shortFirstPageCount;
     private int _pageIndex;
     private int _highlightIndex;
     private bool _isAssociationMode;
@@ -37,6 +53,11 @@ public sealed partial class ImeEngine
     public bool HasCandidates => _allCandidates.Count > 0;
     public string RawInput => _rawInput;
 
+    private int FirstPageCount => _shortFirstPageCount ?? Math.Min(PageSize, _allCandidates.Count);
+    private int TotalPages => !HasCandidates ? 0 : 1 + (_allCandidates.Count - FirstPageCount + PageSize - 1) / PageSize;
+    private int CurrentPageStart => _pageIndex == 0 ? 0 : FirstPageCount + (_pageIndex - 1) * PageSize;
+    private int CurrentPageCount => _pageIndex == 0 ? FirstPageCount : Math.Min(PageSize, _allCandidates.Count - CurrentPageStart);
+
     public void Clear()
     {
         _rawInput = "";
@@ -45,6 +66,7 @@ public sealed partial class ImeEngine
         _pendingPhraseText = "";
         _pendingPhrasePinyin = "";
         _allCandidates.Clear();
+        _shortFirstPageCount = null;
         _pageIndex = 0;
         _highlightIndex = 0;
         _isAssociationMode = false;
@@ -73,7 +95,10 @@ public sealed partial class ImeEngine
     public void ProcessChar(char ch)
     {
         _isAssociationMode = false;
-        SettleIdleHabitSentence();
+        if (_habitBoundaryPending)
+            EndHabitSentence();
+        else
+            SettleIdleHabitSentence();
         _lastCommitLearning = null;
         _settledSentence = null;
         _rawInput += char.ToLowerInvariant(ch);
@@ -108,9 +133,7 @@ public sealed partial class ImeEngine
 
     public bool NextPage()
     {
-        if (_allCandidates.Count == 0) return false;
-        int maxPage = (_allCandidates.Count - 1) / PageSize;
-        if (_pageIndex < maxPage)
+        if (_pageIndex + 1 < TotalPages)
         {
             _pageIndex++;
             _highlightIndex = 0;
@@ -150,16 +173,27 @@ public sealed partial class ImeEngine
 
     public string? SelectCandidate(int indexOnPage, Func<string, bool>? sendOutput = null)
     {
-        if (indexOnPage < 0 || indexOnPage >= PageSize) return null;
+        if (indexOnPage < 0 || indexOnPage >= CurrentPageCount) return null;
 
-        int globalIdx = _pageIndex * PageSize + indexOnPage;
-        if (globalIdx < 0 || globalIdx >= _allCandidates.Count) return null;
-
+        int globalIdx = CurrentPageStart + indexOnPage;
         var chosen = _allCandidates[globalIdx];
         string committed = chosen.Text;
-        string committedOutput = ApplyOutputTransform(committed);
+        bool isSymbol = chosen.SourceTag == SymbolCatalog.CandidateTag;
+        string committedOutput = isSymbol ? committed : ApplyOutputTransform(committed);
 
         if (sendOutput is not null && !sendOutput(committedOutput)) return null;
+
+        if (isSymbol)
+        {
+            // Treat the symbol as a sentence boundary. Leave any preceding Han text
+            // for normal sentence settlement, and never add the symbol to learning.
+            Clear();
+            _habitBoundaryPending = true;
+            _lastCommitLearning = null;
+            _settledSentence = null;
+            _prev2CommittedWord = _lastCommittedWord = null;
+            return committedOutput;
+        }
 
         bool completesComposition = _isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length;
         // Non-top selection signals a stronger preference for the chosen word.
@@ -229,10 +263,9 @@ public sealed partial class ImeEngine
 
     public List<CandidateItem> GetCurrentPageCandidates()
     {
-        int start = _pageIndex * PageSize;
-        if (start >= _allCandidates.Count) return [];
-        int take = Math.Min(PageSize, _allCandidates.Count - start);
-        var slice = _allCandidates.GetRange(start, take);
+        int count = CurrentPageCount;
+        if (count <= 0) return [];
+        var slice = _allCandidates.GetRange(CurrentPageStart, count);
         if (!TraditionalChinese || TraditionalConverter is null)
             return slice;
 
@@ -241,7 +274,7 @@ public sealed partial class ImeEngine
         {
             converted.Add(new CandidateItem
             {
-                Text = TraditionalConverter(c.Text),
+                Text = c.SourceTag == SymbolCatalog.CandidateTag ? c.Text : TraditionalConverter(c.Text),
                 PinyinDisplay = c.PinyinDisplay,
                 ShapeCode = c.ShapeCode,
                 SourceTag = c.SourceTag,
@@ -277,6 +310,7 @@ public sealed partial class ImeEngine
         PageIndex = _pageIndex,
         PageSize = PageSize,
         TotalCandidates = _allCandidates.Count,
+        TotalPages = TotalPages,
         HighlightIndex = _highlightIndex,
         IsAssociationMode = _isAssociationMode,
         IsChineseMode = IsChineseMode,
@@ -287,6 +321,7 @@ public sealed partial class ImeEngine
     private void RebuildCandidates()
     {
         _allCandidates.Clear();
+        _shortFirstPageCount = null;
         if (string.IsNullOrEmpty(_rawInput))
         {
             _preeditDisplay = "";
@@ -309,6 +344,8 @@ public sealed partial class ImeEngine
             : null;
         SyllableSegmentation? fuzzySegment = null;
         double fuzzySegmentScore = double.NegativeInfinity;
+        List<SyllableSegmentation> spSegs = [];
+        List<SyllableSegmentation> qpSegs = [];
 
         if (runWubi && _rawInput.Length <= 4 && !_rawInput.Contains(';'))
         {
@@ -323,7 +360,7 @@ public sealed partial class ImeEngine
 
         if (runShuangpin)
         {
-            var spSegs = PinyinTable.SegmentShuangpin(ActiveScheme, _rawInput, allowShape);
+            spSegs = PinyinTable.SegmentShuangpin(ActiveScheme, _rawInput, allowShape);
             foreach (var seg in spSegs)
             {
                 double segBonus = seg.ShapeFilter is not null ? 28.0 : 4.0;
@@ -351,7 +388,7 @@ public sealed partial class ImeEngine
 
         if (runQuanpin)
         {
-            var qpSegs = PinyinTable.SegmentFullPinyin(_rawInput);
+            qpSegs = PinyinTable.SegmentFullPinyin(_rawInput);
             int minQpTokens = qpSegs.Count > 0
                 ? qpSegs.Min(s => s.Syllables.Length + (string.IsNullOrEmpty(s.TrailingPartial) ? 0 : 1))
                 : 0;
@@ -408,7 +445,47 @@ public sealed partial class ImeEngine
             .ToList();
 
         InsertLearnedSentence(learned);
+        if (SymbolCandidatesEnabled)
+            InsertSymbolCandidates(qpSegs.Concat(spSegs));
         _preeditDisplay = bestPreedit ?? _rawInput;
+    }
+
+    private void InsertSymbolCandidates(IEnumerable<SyllableSegmentation> segments)
+    {
+        var symbols = segments.Where(IsCompleteSpelling)
+            .SelectMany(s => SymbolCatalog.Lookup(string.Concat(s.Syllables)))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (symbols.Count == 0 && _rawInput.Length >= 3)
+        {
+            symbols = segments.Where(s => s.ShapeFilter is null &&
+                    s.Syllables.Length >= (s.TrailingPartial is null ? 2 : 1) &&
+                    s.Syllables.All(PinyinTable.ValidSyllables.Contains))
+                .SelectMany(s => SymbolCatalog.LookupPrefix(string.Concat(s.Syllables) + s.TrailingPartial))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+        }
+        if (symbols.Count == 0) return;
+
+        var seen = new HashSet<string>(_allCandidates.Select(c => ApplyOutputTransform(c.Text)), StringComparer.Ordinal);
+        var toInsert = symbols.Where(seen.Add).Select(symbol => new CandidateItem
+        {
+            Text = symbol, SourceTag = SymbolCatalog.CandidateTag, ConsumedLength = _rawInput.Length
+        }).ToList();
+        if (toInsert.Count == 0) return;
+
+        // Keep the first choice and the existing learned-sentence slot.
+        int insertAt = _allCandidates.Count > 1 && _allCandidates[1].SourceTag == "常用"
+            ? 2 : Math.Min(1, _allCandidates.Count);
+        int firstPageLimit = Math.Clamp(PageSize - insertAt, 0, Math.Min(2, toInsert.Count));
+        _allCandidates.InsertRange(insertAt, toInsert.Take(firstPageLimit));
+
+        if (toInsert.Count > firstPageLimit)
+        {
+            int overflowAt = Math.Min(PageSize, _allCandidates.Count);
+            if (overflowAt < PageSize) _shortFirstPageCount = overflowAt;
+            _allCandidates.InsertRange(overflowAt, toInsert.Skip(firstPageLimit));
+        }
     }
 
     private List<CandidateItem> DecodeWubi(string code, double modeBonus, out double topScore)
@@ -678,7 +755,9 @@ public sealed partial class ImeEngine
         for (int take = Math.Min(seg.Syllables.Length - (hasTrailing ? 0 : 1), 4); take >= 1; take--)
         {
             string subKey = string.Join(' ', seg.Syllables.Take(take));
-            int consumed = seg.IsShuangpin ? take * 2 : seg.Syllables.Take(take).Sum(x => x.Length);
+            int consumed = seg.IsShuangpin
+                ? seg.FirstShuangpinSyllableLength + (take - 1) * 2
+                : seg.Syllables.Take(take).Sum(x => x.Length);
             if (hasSeparators)
             {
                 int rawOffset = 0;

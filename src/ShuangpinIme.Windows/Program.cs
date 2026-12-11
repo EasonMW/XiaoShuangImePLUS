@@ -6,7 +6,7 @@ namespace ShuangpinIme.Windows;
 
 internal static class Program
 {
-    private static int Main()
+    private static int Main(string[] args)
     {
         using var mutex = new Mutex(true, "Local\\XiaoShuangIme_SingleInstance_Mutex", out bool createdNew);
         if (!createdNew)
@@ -23,7 +23,7 @@ internal static class Program
 
         try
         {
-            using var app = new ImeHostApp();
+            using var app = new ImeHostApp(args.Contains("--tsf", StringComparer.OrdinalIgnoreCase));
             return app.Run();
         }
         finally

@@ -161,8 +161,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     private AppUpdateCheckResult? _availableAppUpdate;
     internal static string CurrentAppVersion { get; } = typeof(ImeHostApp).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
-    public ImeHostApp()
+    public ImeHostApp(bool useTsf = false)
     {
+        _useTsf = useTsf;
         _instance = this;
         _hInstance = GetModuleHandleW(null);
         _taskbarCreatedMessage = RegisterWindowMessageW("TaskbarCreated");
@@ -201,7 +202,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         _hudRenderer = new KeyboardRenderer();
         _candRenderer = new CandidateRenderer();
         _settingsWindow = new SettingsWindow(this, _hInstance);
-        _hudVisible = _config.ShowHud && !_config.AutoHideHudWhenIdle;
+        _hudVisible = !_useTsf && _config.ShowHud && !_config.AutoHideHudWhenIdle;
 
         // Default auto-start ON on first launch
         if (!_config.AutoStartInitialized)
@@ -260,7 +261,10 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         RegisterGlobalHotkeys();
         _inputTarget = GetInputTarget();
         SyncSystemImeMode();
-        InstallKeyboardHook();
+        if (_useTsf)
+            StartTsfHost();
+        else
+            InstallKeyboardHook();
         _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         _focusHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         RedrawHud();
@@ -302,7 +306,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
     private nint GetCurrentTrayIcon()
     {
-        if (!_config.ImeEnabled) return _hTrayIconOff != 0 ? _hTrayIconOff : _hIconSmall;
+        if (!_config.ImeEnabled || (_useTsf && _tsfSession is null))
+            return _hTrayIconOff != 0 ? _hTrayIconOff : _hIconSmall;
         if (!_engine.IsChineseMode) return _hTrayIconEn != 0 ? _hTrayIconEn : _hIconSmall;
         if (_engine.InputMode == InputMode.XiaoheYinXing) return _hTrayIconCnYx != 0 ? _hTrayIconCnYx : _hIconSmall;
         return _hTrayIconCn != 0 ? _hTrayIconCn : _hIconSmall;
@@ -361,7 +366,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
     private string BuildTrayTip()
     {
-        string mode = !_config.ImeEnabled
+        string mode = _useTsf && _tsfSession is null ? "TSF 未激活" : !_config.ImeEnabled
             ? "已暂停"
             : (!_engine.IsChineseMode
                 ? "英文"
@@ -471,6 +476,41 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         bool shouldShow = _config.ImeEnabled && _engine.IsChineseMode &&
                           (state.RawInput.Length > 0 ||
                            (state.IsAssociationMode && state.Candidates.Count > 0));
+        RECT tsfWork = default;
+        if (_useTsf)
+        {
+            shouldShow = shouldShow && _tsfCaret is { } && _tsfSession is not null && _tsfPending is null;
+            if (_tsfCaret is { } anchor)
+                tsfWork = GetWorkAreaForPoint(anchor.Left, anchor.Top);
+        }
+
+        float scale = GetCandidateEffectiveScale();
+        if (_useTsf && shouldShow)
+        {
+            if (GetDpiForWindow(FocusedInputWindow) is uint dpi and > 0)
+                scale *= dpi / (float)_dpi;
+        }
+
+        bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
+        var (w, h) = shouldShow && scale > 0 ? _candRenderer.Measure(state, scale, showShape) : (0, 0);
+        if (_useTsf && shouldShow && _tsfCaret is { } caret)
+        {
+            int availableWidth = tsfWork.Right - tsfWork.Left - 16;
+            if (w > availableWidth && availableWidth > 0)
+            {
+                scale *= (float)availableWidth / w;
+                (w, h) = _candRenderer.Measure(state, scale, showShape);
+            }
+            int y = caret.Bottom + 6;
+            if (y + h > tsfWork.Bottom) y = caret.Top - h - 6;
+            shouldShow = w > 0 && w <= availableWidth && h > 0 &&
+                         y >= tsfWork.Top && y + h <= tsfWork.Bottom;
+            if (shouldShow)
+            {
+                _candX = Math.Clamp(caret.Left, tsfWork.Left + 8, tsfWork.Right - w - 8);
+                _candY = y;
+            }
+        }
 
         if (!shouldShow)
         {
@@ -482,18 +522,14 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
             return;
         }
 
-        float scale = GetCandidateEffectiveScale();
-        bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
-        var (w, h) = _candRenderer.Measure(state, scale, showShape);
-
         // Lock anchor position while candidate window stays open so clicking ◀/▶ never jumps/chases the mouse!
         if (!_candVisible)
         {
-            (_candX, _candY) = GetCandidateAnchorPosition(w, h);
+            if (!_useTsf) (_candX, _candY) = GetCandidateAnchorPosition(w, h);
             ShowWindow(_candHwnd, SW_SHOWNOACTIVATE);
             _candVisible = true;
         }
-        else
+        else if (!_useTsf)
         {
             var work = GetWorkAreaForPoint(_candX, _candY);
             const int margin = 8;
@@ -605,6 +641,11 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
     private void ToggleImeChinese()
     {
+        if (_useTsf)
+        {
+            ToggleTsfChinese();
+            return;
+        }
         if (_isSwitchingSystemIme) return;
 
         RefreshInputTarget();
@@ -652,6 +693,12 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     private void SyncSystemImeMode()
     {
         RefreshInputTarget();
+        if (_useTsf)
+        {
+            if (_tsfSession is not null && Environment.TickCount64 - _tsfLastSeen > 500)
+                ResetTsfSession();
+            return;
+        }
         nint window = GetExternalInputWindow();
         if (window == 0) window = _systemImeMode?.InputWindow ?? 0;
         if (window == 0) return;
@@ -666,7 +713,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         if (_hudHwnd == 0) return;
 
         // Master switch OFF -> always stay hidden
-        if (!_config.ShowHud)
+        if (!_config.ShowHud || (_useTsf && _tsfSession is null))
         {
             KillTimer(_hudHwnd, TimerAutoHideHud);
             if (_hudVisible)
@@ -721,7 +768,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                     ShowWindow(_hudHwnd, SW_HIDE);
                 }
             }
-            else if (!_hudVisible)
+            else if (!_hudVisible && (!_useTsf || _tsfSession is not null))
             {
                 _hudVisible = true;
                 ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
@@ -735,7 +782,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     {
         KillTimer(_hudHwnd, TimerAutoHideHud);
         _config.ShowHud = !_config.ShowHud;
-        if (_config.ShowHud)
+        if (_config.ShowHud && (!_useTsf || _tsfSession is not null))
         {
             _hudVisible = true;
             ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
@@ -1398,7 +1445,10 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                         cy >= bounds.Y && cy <= bounds.Y + bounds.Height)
                     {
                         var state = _engine.GetViewState();
-                        CommitCandidate(idx, state.PageIndex);
+                        if (_useTsf)
+                            QueueTsfCandidate(idx, state);
+                        else
+                            CommitCandidate(idx, state.PageIndex);
                         RedrawHud();
                         RefreshCandidateWindow();
                         _settingsWindow.RedrawIfVisible();
@@ -1658,6 +1708,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         if (target == _inputTarget) return false;
 
         _inputTarget = target;
+        if (_useTsf) ResetTsfSession();
         _lShiftDownAlone = false;
         _engine.ResetInputContext();
         UpdateLearningTarget();

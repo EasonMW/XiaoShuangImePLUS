@@ -506,8 +506,46 @@ public sealed class LexiconStore : IDisposable
         }
     }
 
+    public void ClearUserDict()
+    {
+        _userEntries.Clear();
+        _userBigrams.Clear();
+
+        RemoveUserWords(_byPinyin, decrementCounter: true);
+        RemoveUserWords(_byInitials, decrementCounter: false);
+        LoadBuiltInSeed();
+
+        NgramModel.LoadUserTransitions(_userBigrams, null);
+        Habits.Clear();
+        Habits.MarkSaved();
+        _unsavedLearningOps = 0;
+    }
+
+    private void RemoveUserWords(Dictionary<string, List<WordEntry>> map, bool decrementCounter)
+    {
+        List<string>? emptyKeys = null;
+        foreach (var kv in map)
+        {
+            var list = kv.Value;
+            int removed = list.RemoveAll(e => e.IsUserWord);
+            if (decrementCounter && removed > 0)
+                _memEntries = Math.Max(0, _memEntries - removed);
+            if (list.Count == 0)
+            {
+                emptyKeys ??= [];
+                emptyKeys.Add(kv.Key);
+            }
+        }
+        if (emptyKeys is not null)
+        {
+            foreach (var key in emptyKeys)
+                map.Remove(key);
+        }
+    }
+
     public void LoadUserDict(string userDictPath)
     {
+        ClearUserDict();
         if (!File.Exists(userDictPath)) return;
         try
         {

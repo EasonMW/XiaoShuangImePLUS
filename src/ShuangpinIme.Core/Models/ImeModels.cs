@@ -126,6 +126,9 @@ public sealed class ImeViewState
     [JsonPropertyName("totalCandidates")]
     public int TotalCandidates { get; set; }
 
+    [JsonPropertyName("totalPages")]
+    public int TotalPages { get; set; }
+
     [JsonPropertyName("highlightIndex")]
     public int HighlightIndex { get; set; }
 
@@ -264,6 +267,9 @@ public sealed class AppConfig
 
     [JsonPropertyName("adaptiveFuzzyEnabled")]
     public bool AdaptiveFuzzyEnabled { get; set; } = true;
+
+    [JsonPropertyName("symbolCandidatesEnabled")]
+    public bool SymbolCandidatesEnabled { get; set; } = true;
 
     [JsonPropertyName("fuzzyOverrides")]
     public Dictionary<string, bool> FuzzyOverrides { get; set; } = new(StringComparer.Ordinal);

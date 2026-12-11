@@ -128,6 +128,7 @@ internal static class BuiltinLexiconData
     // Format: "word|pinyin with spaces|freq"
     public static readonly string[] SeedWords =
     [
+        "欧姆|ou mu|20950",
         // 高频日常词汇
         "我们|wo men|85000", "你们|ni men|70000", "他们|ta men|72000", "她们|ta men|50000",
         "你好|ni hao|95000", "大家好|da jia hao|65000", "早上好|zao shang hao|52000", "晚上好|wan shang hao|50000",

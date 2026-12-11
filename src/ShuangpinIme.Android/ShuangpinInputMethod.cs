@@ -1,15 +1,17 @@
 using Android.App;
 using Android.Content;
+using Android.Content.Res;
 using Android.InputMethodServices;
+using Android.OS;
 using Android.Text;
 using Android.Util;
 using Android.Views;
 using Android.Views.InputMethods;
+using Color = Android.Graphics.Color;
 using Keycode = Android.Views.Keycode;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
-using ShuangpinIme.Core.Schemes;
 
 namespace ShuangpinIme.Android;
 
@@ -17,50 +19,59 @@ namespace ShuangpinIme.Android;
     Permission = "android.permission.BIND_INPUT_METHOD")]
 [IntentFilter(["android.view.InputMethod"])]
 [MetaData("android.view.im", Resource = "@xml/input_method")]
-public sealed class ShuangpinInputMethod : InputMethodService
+public sealed class ShuangpinInputMethod : InputMethodService, ISharedPreferencesOnSharedPreferenceChangeListener
 {
     private const string ComponentName = "com.xiaoshuang.ime.ShuangpinInputMethod";
     private const string LogTag = "XiaoShuangIme";
     private const string LexiconName = "lexicon.bin";
     private const string GrammarName = "wanxiang-lts-zh-hans.gram";
+
     private readonly LexiconStore _lexicon = new();
-    private readonly ShuangpinScheme _scheme = SchemeCatalog.CreateXiaohe();
+    private ShuangpinScheme _scheme = null!;
     private ImeEngine _engine = null!;
     private ISharedPreferences _preferences = null!;
+    private ImeSettingsSnapshot _settings = new();
     private KeyboardCanvasView? _keyboard;
     private string _userDictPath = "";
-    private bool _showHints;
-    private bool _darkTheme;
     private bool _chinese = true;
     private bool _asciiField;
     private bool _numericField;
+    private bool _editorAllowsLearning = true;
     private volatile bool _destroyed;
     private int _selectionStart;
     private int _selectionEnd;
     private int _expectedSelection = -1;
     private ImeAction? _enterAction;
-    private string _enterLabel = "换行 ↵";
+    private string _enterLabel = "换行";
 
     public override void OnCreate()
     {
         base.OnCreate();
-        _preferences = GetSharedPreferences("ime", FileCreationMode.Private)!;
-        _engine = new ImeEngine(_lexicon, _scheme) { PageSize = 100 };
-        var mode = (InputMode)_preferences.GetInt("mode", (int)InputMode.HybridShuangpinAndQuanpin);
-        if (mode is InputMode.ShuangpinOnly or InputMode.QuanpinOnly)
-            _engine.InputMode = mode;
-        _showHints = _preferences.GetBoolean("hints", false);
-        bool systemDark = (Resources?.Configuration?.UiMode & global::Android.Content.Res.UiMode.NightMask) ==
-            global::Android.Content.Res.UiMode.NightYes;
-        _darkTheme = _preferences.GetBoolean("dark", systemDark);
+        _preferences = ImeSettingsStore.Open(this);
+        _preferences.RegisterOnSharedPreferenceChangeListener(this);
+        _settings = ImeSettingsStore.Load(_preferences);
+        _scheme = ImeSettingsStore.ResolveScheme(_settings.SchemeId);
+        _engine = new ImeEngine(_lexicon, _scheme)
+        {
+            PageSize = 100,
+            InputMode = _settings.InputMode,
+            LearnFromCommits = _settings.SmartLearning
+        };
+
         _userDictPath = Path.Combine(FilesDir!.AbsolutePath, "learning.json");
         _lexicon.LoadUserDict(_userDictPath);
 
         string cachePath = Path.Combine(NoBackupFilesDir!.AbsolutePath, LexiconName);
         string grammarPath = Path.Combine(FilesDir.AbsolutePath, GrammarName);
         long packageStamp = File.GetLastWriteTimeUtc(ApplicationInfo!.SourceDir!).Ticks;
-        if (_preferences.GetLong("lexiconPackageStamp", -1) != packageStamp ||
-            _lexicon.LoadBinaryCache(cachePath, grammarPath) == 0)
+        int loaded = _preferences.GetLong("lexiconPackageStamp", -1) == packageStamp
+            ? _lexicon.LoadBinaryCache(cachePath, grammarPath)
+            : 0;
+        if (loaded > 0)
+        {
+            _preferences.Edit()!.PutInt(ImeSettingsStore.KeyLexiconEntries, loaded)!.Apply();
+        }
+        else
         {
             _ = Task.Run(() => InstallPackagedLexicon(cachePath, grammarPath, packageStamp));
         }
@@ -68,12 +79,20 @@ public sealed class ShuangpinInputMethod : InputMethodService
 
     public override View OnCreateInputView()
     {
-        _keyboard = new KeyboardCanvasView(this, _scheme, OnKey, SelectCandidate, RequestHide);
+        _keyboard = new KeyboardCanvasView(this, _scheme, OnKey, SelectCandidate, ChangeEnginePage, RequestHide, OpenSettings);
+        ApplyNavigationBarStyle();
         UpdateKeyboard();
         return _keyboard;
     }
 
     public override bool OnEvaluateFullscreenMode() => false;
+
+    public override void OnConfigurationChanged(Configuration? newConfig)
+    {
+        base.OnConfigurationChanged(newConfig!);
+        ApplyNavigationBarStyle();
+        UpdateKeyboard();
+    }
 
     public override void OnStartInput(EditorInfo? attribute, bool restarting)
     {
@@ -88,7 +107,9 @@ public sealed class ShuangpinInputMethod : InputMethodService
     public override void OnStartInputView(EditorInfo? attribute, bool restarting)
     {
         base.OnStartInputView(attribute, restarting);
+        ReloadSettings();
         ConfigureEditor(attribute);
+        ApplyNavigationBarStyle();
         _keyboard?.ResetLayout(_numericField);
         UpdateKeyboard();
     }
@@ -129,10 +150,73 @@ public sealed class ShuangpinInputMethod : InputMethodService
     public override void OnDestroy()
     {
         _destroyed = true;
+        _preferences.UnregisterOnSharedPreferenceChangeListener(this);
         EndSession();
         _keyboard = null;
         _lexicon.Dispose();
         base.OnDestroy();
+    }
+
+    public void OnSharedPreferenceChanged(ISharedPreferences? sharedPreferences, string? key)
+    {
+        if (_destroyed || key is null or ImeSettingsStore.KeyLexiconEntries or "lexiconPackageStamp")
+            return;
+
+        if (key == "user_dict_cleared_at")
+        {
+            _lexicon.LoadUserDict(_userDictPath);
+            _engine.ResetInputContext();
+            UpdateKeyboard();
+            return;
+        }
+
+        ReloadSettings();
+        ApplyNavigationBarStyle();
+        UpdateKeyboard();
+    }
+
+    private void ReloadSettings()
+    {
+        ImeSettingsSnapshot updated = ImeSettingsStore.Load(_preferences);
+        bool schemeChanged = !updated.SchemeId.Equals(_settings.SchemeId, StringComparison.OrdinalIgnoreCase);
+        _settings = updated;
+
+        if (schemeChanged)
+        {
+            _scheme = ImeSettingsStore.ResolveScheme(_settings.SchemeId);
+            _engine.ActiveScheme = _scheme;
+            _engine.ResetInputContext();
+            _keyboard?.UpdateSchemeHints(_scheme);
+        }
+
+        if (_engine.InputMode != _settings.InputMode)
+        {
+            _engine.InputMode = _settings.InputMode;
+            _engine.ResetInputContext();
+        }
+
+        _engine.LearnFromCommits = _editorAllowsLearning && _settings.SmartLearning;
+    }
+
+    private void ApplyNavigationBarStyle()
+    {
+        Window? win = Window?.Window;
+        if (win is null) return;
+        bool dark = _settings.ResolveDark(Resources);
+        Color navColor = dark ? Color.Rgb(28, 28, 30) : Color.Rgb(209, 211, 217);
+#pragma warning disable CA1422
+        win.SetNavigationBarColor(navColor);
+#pragma warning restore CA1422
+
+        if (OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            var controller = win.InsetsController;
+            if (controller is not null)
+            {
+                int mask = (int)WindowInsetsControllerAppearance.LightNavigationBars;
+                controller.SetSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        }
     }
 
     private void ConfigureEditor(EditorInfo? info)
@@ -146,11 +230,12 @@ public sealed class ShuangpinInputMethod : InputMethodService
             variation is InputTypes.TextVariationPassword or InputTypes.TextVariationVisiblePassword
                 or InputTypes.TextVariationWebPassword;
         _asciiField = inputClass != InputTypes.ClassText || privateField || flags.HasFlag(ImeFlags.ForceAscii);
-        _engine.LearnFromCommits = !privateField &&
+        _editorAllowsLearning = !privateField &&
             !(OperatingSystem.IsAndroidVersionAtLeast(26) && flags.HasFlag(ImeFlags.NoPersonalizedLearning));
+        _engine.LearnFromCommits = _editorAllowsLearning && _settings.SmartLearning;
 
         _enterAction = null;
-        _enterLabel = "换行 ↵";
+        _enterLabel = "换行";
         if (info is null || flags.HasFlag(ImeFlags.NoEnterAction) ||
             (inputClass == InputTypes.ClassText && type.HasFlag(InputTypes.TextFlagMultiLine))) return;
 
@@ -221,31 +306,38 @@ public sealed class ShuangpinInputMethod : InputMethodService
                     CommitText(connection, "\n");
                 _engine.ResetInputContext();
                 break;
-            case "双拼":
-            case "全拼":
-            case "混输":
+            case "切换模式":
                 FlushComposition(connection);
                 _engine.ResetInputContext();
-                _engine.InputMode = key switch
+                InputMode nextMode = _engine.InputMode switch
                 {
-                    "双拼" => InputMode.ShuangpinOnly,
-                    "全拼" => InputMode.QuanpinOnly,
+                    InputMode.HybridShuangpinAndQuanpin => InputMode.ShuangpinOnly,
+                    InputMode.ShuangpinOnly => InputMode.QuanpinOnly,
                     _ => InputMode.HybridShuangpinAndQuanpin
                 };
+                _engine.InputMode = nextMode;
                 _chinese = true;
-                _preferences.Edit()!.PutInt("mode", (int)_engine.InputMode)!.Apply();
+                ImeSettingsStore.SaveInputMode(_preferences, nextMode);
+                _settings = ImeSettingsStore.Load(_preferences);
                 break;
             case "提示":
-                _showHints = !_showHints;
-                _preferences.Edit()!.PutBoolean("hints", _showHints)!.Apply();
+                bool nextHints = !_settings.ShowHints;
+                ImeSettingsStore.SaveShowHints(_preferences, nextHints);
+                _settings = ImeSettingsStore.Load(_preferences);
                 break;
             case "主题":
-                _darkTheme = !_darkTheme;
-                _preferences.Edit()!.PutBoolean("dark", _darkTheme)!.Apply();
+                bool currentlyDark = _settings.ResolveDark(Resources);
+                ThemeMode nextTheme = currentlyDark ? ThemeMode.Light : ThemeMode.Dark;
+                ImeSettingsStore.SaveThemeMode(_preferences, nextTheme);
+                _settings = ImeSettingsStore.Load(_preferences);
+                ApplyNavigationBarStyle();
                 break;
             default:
                 if (IsChinese && key.Length == 1 &&
-                    (char.IsAsciiLetterLower(key[0]) || (key == "'" && _engine.HasActiveComposition)))
+                    (char.IsAsciiLetterLower(key[0]) ||
+                     (key == "'" && _engine.HasActiveComposition) ||
+                     (key == ";" && _scheme.ShowSemicolonKey && _engine.InputMode != InputMode.QuanpinOnly &&
+                      _engine.HasActiveComposition)))
                 {
                     _engine.ProcessChar(key[0]);
                 }
@@ -256,7 +348,10 @@ public sealed class ShuangpinInputMethod : InputMethodService
                     {
                         FlushComposition(connection);
                         _engine.ResetInputContext();
-                        CommitText(connection, key == "," && IsChinese ? "，" : key);
+                        string toCommit = key == "smart_punct"
+                            ? (IsChinese ? "，" : ".")
+                            : key;
+                        CommitText(connection, toCommit);
                     }
                     finally
                     {
@@ -268,7 +363,28 @@ public sealed class ShuangpinInputMethod : InputMethodService
         UpdateKeyboard();
     }
 
+    private void OpenSettings()
+    {
+        try
+        {
+            var intent = new Intent(this, typeof(SettingsActivity));
+            intent.AddFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop);
+            StartActivity(intent);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(LogTag, $"Failed to open settings: {ex.Message}");
+        }
+    }
+
     private bool IsChinese => _chinese && !_asciiField;
+
+    private void ChangeEnginePage(int delta)
+    {
+        if (delta > 0) _engine.NextPage();
+        else if (delta < 0) _engine.PrevPage();
+        UpdateKeyboard();
+    }
 
     private void SelectCandidate(int index)
     {
@@ -314,8 +430,25 @@ public sealed class ShuangpinInputMethod : InputMethodService
 
     private void RequestHide() => RequestHideSelf(0);
 
-    private void UpdateKeyboard() => _keyboard?.SetState(_engine.GetViewState(), _engine.HasActiveComposition,
-        IsChinese, _asciiField, _showHints, _darkTheme, _enterLabel, _enterAction.HasValue);
+    private void UpdateKeyboard()
+    {
+        if (_keyboard is null) return;
+        bool dark = _settings.ResolveDark(Resources);
+        string modeBadge = ImeSettingsStore.GetInputModeShortLabel(_engine.InputMode, _scheme);
+        _keyboard.SetState(
+            _engine.GetViewState(),
+            _engine.HasActiveComposition,
+            IsChinese,
+            _asciiField,
+            _settings.ShowHints,
+            _settings.KeyPopupPreview,
+            _settings.HapticFeedback,
+            dark,
+            _settings.BodyHeightDp,
+            modeBadge,
+            _enterLabel,
+            _enterAction.HasValue);
+    }
 
     private void InstallPackagedLexicon(string cachePath, string grammarPath, long packageStamp)
     {
@@ -329,7 +462,10 @@ public sealed class ShuangpinInputMethod : InputMethodService
             int entries = _lexicon.LoadBinaryCache(cachePath, grammarPath);
             if (entries > 0)
             {
-                _preferences.Edit()!.PutLong("lexiconPackageStamp", packageStamp)!.Apply();
+                _preferences.Edit()!
+                    .PutLong("lexiconPackageStamp", packageStamp)!
+                    .PutInt(ImeSettingsStore.KeyLexiconEntries, entries)!
+                    .Apply();
                 Log.Info(LogTag, $"Loaded {entries} mapped entries");
             }
             else

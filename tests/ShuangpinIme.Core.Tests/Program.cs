@@ -4,6 +4,7 @@ using System.Text;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
+using ShuangpinIme.Core.Pinyin;
 using ShuangpinIme.Core.Schemes;
 using ShuangpinIme.Core.Updater;
 
@@ -289,6 +290,12 @@ if (Directory.Exists(dictsDir))
     Console.WriteLine($"[INFO] Loaded {added:N0} entries from rime-ice in {sw.ElapsedMilliseconds} ms (total={bigLex.TotalEntries:N0})");
 
     var bigEng = new ImeEngine(bigLex, xiaohe) { InputMode = InputMode.HybridShuangpinAndQuanpin };
+    TypeAndCheck(bigEng, "oumu", "欧姆", "雾凇大词库混输 oumu 首选欧姆");
+    Assert(bigEng.GetCurrentPageCandidates().Any(c => c is { Text: "Ω", SourceTag: "符号" }),
+        "雾凇大词库混输 oumu 首页召回 Ω");
+    TypeAndCheck(bigEng, "zmu", "欧姆", "雾凇大词库混输 zmu 首选欧姆");
+    Assert(bigEng.GetCurrentPageCandidates().Any(c => c is { Text: "Ω", SourceTag: "符号" }),
+        "雾凇大词库混输 zmu 首页召回 Ω");
     TypeAndCheck(bigEng, "nihao", "你好", "雾凇大词库(全拼)：nihao -> 你好");
     var stNihao = bigEng.GetViewState();
     Assert(stNihao.TotalCandidates >= 15, "雾凇大词库 nihao 多页候选词数量", $"total={stNihao.TotalCandidates}, page1={string.Join(",", stNihao.Candidates.Select(c => c.Text))}");
@@ -711,6 +718,130 @@ Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
     finally
     {
         try { Directory.Delete(tmpNgDir, recursive: true); } catch { }
+    }
+}
+
+// 16. [Gemini] 特殊符号拼音直出测试（全拼 / 双拼 / 不抢首选 / 不污染学习 / 开关控制）
+{
+    var symbolLexicon = new LexiconStore();
+    var symEng = new ImeEngine(symbolLexicon, xiaohe, new ManualHabitClock())
+    {
+        InputMode = InputMode.QuanpinOnly,
+        SentenceMemoryEnabled = true,
+        AppHabitsEnabled = true
+    };
+    foreach (char c in "oumu") symEng.ProcessChar(c);
+    var stOumu = symEng.GetViewState();
+    Assert(stOumu.Candidates.Count >= 2 && stOumu.Candidates[0].Text == "欧姆" &&
+        stOumu.Candidates.Skip(1).Take(4).Any(c => c.Text == "Ω" && c.SourceTag == "符号"),
+        "全拼 oumu 首页召回 Ω 且不抢占汉字第 1 位", string.Join(",", stOumu.Candidates.Select(c => c.Text)));
+
+    symEng.InputMode = InputMode.ShuangpinOnly;
+    TypeAndCheck(symEng, "zmu", "欧姆", "小鹤双拼 zmu 首选欧姆");
+    Assert(symEng.GetViewState().Candidates.Skip(1).Any(c => c is { Text: "Ω", SourceTag: "符号" }),
+        "小鹤双拼 zmu 首页召回 Ω");
+    foreach (var scheme in SchemeCatalog.GetBuiltIns())
+    {
+        string Encode(string syllable) =>
+            (from first in scheme.Keys.Keys
+             from second in scheme.Keys.Keys
+             let pair = first.ToLowerInvariant() + second.ToLowerInvariant()
+             where PinyinTable.DecodeShuangpinPair(scheme, pair).Contains(syllable)
+             select pair).First();
+
+        symEng.ActiveScheme = scheme;
+        string keys = Encode("ou") + Encode("mu");
+        symEng.Clear(); foreach (char c in keys) symEng.ProcessChar(c);
+        var candidates = symEng.GetCurrentPageCandidates();
+        Assert(candidates.FirstOrDefault()?.Text == "欧姆" && candidates.Skip(1).Any(c => c is { Text: "Ω", SourceTag: "符号" }),
+            $"{scheme.Name}标准编码 {keys} 首选欧姆并召回 Ω");
+    }
+
+    symEng.ActiveScheme = xiaohe;
+    symEng.Clear(); foreach (char c in "oum") symEng.ProcessChar(c);
+    Assert(symEng.GetCurrentPageCandidates().Any(c => c.Text == "Ω"), "小鹤双拼尾音节前缀 oum 召回 Ω");
+
+    symEng.InputMode = InputMode.QuanpinOnly;
+    symEng.Clear(); foreach (char c in "sheshid") symEng.ProcessChar(c);
+    Assert(symEng.GetCurrentPageCandidates().Any(c => c.Text == "℃"), "全拼尾音节前缀 sheshid 召回 ℃");
+    symEng.Clear(); foreach (char c in "sheshidu") symEng.ProcessChar(c);
+    Assert(symEng.GetViewState().Candidates.Any(c => c.Text == "℃" && c.SourceTag == "符号"), "全拼 sheshidu 召回 ℃");
+
+    symEng.Clear(); foreach (char c in "duihao") symEng.ProcessChar(c);
+    Assert(symEng.GetViewState().Candidates.Any(c => c.Text == "✓" && c.SourceTag == "符号"), "全拼 duihao 召回 ✓");
+
+    symEng.Clear(); foreach (char c in "pai") symEng.ProcessChar(c);
+    Assert(symEng.GetViewState().Candidates.Any(c => c.Text == "π" && c.SourceTag == "符号"), "全拼 pai 召回 π");
+
+    symEng.PageSize = 100;
+    symEng.Clear(); foreach (char c in "jiantou") symEng.ProcessChar(c);
+    var stArrow = symEng.GetViewState();
+    Assert(stArrow.Candidates.Count(c => c.SourceTag == "符号") == 2 && stArrow.Candidates.Any(c => c.Text == "→") &&
+        symEng.SelectCandidate(stArrow.Candidates.Count) is null && stArrow.TotalPages == 2 && symEng.NextPage() &&
+        symEng.GetCurrentPageCandidates().Select(c => c.Text).SequenceEqual(["↑", "↓", "↔"]) && symEng.PrevPage(),
+        "jiantou 候选不足一页时也只在首页放两个符号，翻页可选其余三个");
+
+    symEng.PageSize = 5;
+    TypeAndCheck(symEng, "womenjintian", "我们今天", "符号测试准备已输入的四字短句");
+    symEng.SelectCandidate(0);
+    int beforeSymLearn = symbolLexicon.UserLearnedCount;
+    int beforeHabitOps = symbolLexicon.Habits.UnsavedOps;
+    foreach (char c in "oumu") symEng.ProcessChar(c);
+    int symbolIndex = symEng.GetCurrentPageCandidates().FindIndex(c => c.Text == "Ω");
+    Assert(symEng.SelectCandidate(symbolIndex, _ => false) is null && symEng.RawInput == "oumu",
+        "应用接收失败时保留符号组合串");
+    Assert(symEng.SelectCandidate(symbolIndex) == "Ω" && !symEng.HasCandidates && !symEng.NotifyPostCommitBackspace() &&
+        symbolLexicon.UserLearnedCount == beforeSymLearn && symbolLexicon.Habits.UnsavedOps == beforeHabitOps,
+        "提交 Ω 保留原字符，不触发学习或联想");
+    symEng.EndHabitSentence();
+    foreach (char c in "womenjintian") symEng.ProcessChar(c);
+    symEng.SelectCandidate(0);
+    symEng.EndHabitSentence();
+    Assert(symbolLexicon.Habits.GetSentences() is [{ Text: "我们今天", Count: 2 }],
+        "重复输入整句仍只沉淀纯汉字短句");
+
+    symEng.Clear(); foreach (char c in "oumu") symEng.ProcessChar(c);
+    symEng.SymbolCandidatesEnabled = false;
+    Assert(symEng.GetViewState().Candidates.All(c => c.SourceTag != "符号") && symEng.RawInput == "oumu",
+        "关闭开关立即隐藏当前组合串的符号");
+    symEng.SymbolCandidatesEnabled = true;
+    Assert(symEng.GetViewState().Candidates.Any(c => c.Text == "Ω"), "重新打开开关立即恢复符号候选");
+
+    var disabled = System.Text.Json.JsonSerializer.Deserialize("""{"symbolCandidatesEnabled":false}""", CoreJsonContext.Default.AppConfig);
+    Assert(legacyCfg?.SymbolCandidatesEnabled == true && disabled?.SymbolCandidatesEnabled == false,
+        "旧配置默认启用符号候选，显式关闭可从配置读取");
+}
+
+// 17. 清空个人词库后重新加载不残留旧学习记录且不会回写 (Android P1 回归)
+{
+    string tempDir = Path.Combine(Path.GetTempPath(), $"xs_clear_userdict_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+    try
+    {
+        string dictPath = Path.Combine(tempDir, "learning.json");
+        using var clearLex = new LexiconStore();
+        clearLex.RecordCommit("小双测试词", "xiao shuang ce shi ci", "今天", 1, "我们");
+        clearLex.SaveUserDict(dictPath);
+        Assert(clearLex.UserLearnedCount == 1 && File.Exists(dictPath), "清空前已写入旧个人词库");
+
+        File.Delete(dictPath);
+        clearLex.LoadUserDict(dictPath);
+        Assert(clearLex.UserLearnedCount == 0 && clearLex.LookupExact("xiao shuang ce shi ci").All(w => w.Text != "小双测试词"),
+            "删除 learning.json 后重载会清空内存旧词条");
+
+        clearLex.RecordCommit("新词条", "xin ci tiao", null);
+        clearLex.SaveUserDict(dictPath);
+
+        using var reloaded = new LexiconStore();
+        reloaded.LoadUserDict(dictPath);
+        Assert(reloaded.UserLearnedCount == 1 &&
+            reloaded.LookupExact("xiao shuang ce shi ci").All(w => w.Text != "小双测试词") &&
+            reloaded.LookupExact("xin ci tiao").Any(w => w.Text == "新词条"),
+            "清空后再学习新词保存，旧记录绝不会重新写回");
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 }
 

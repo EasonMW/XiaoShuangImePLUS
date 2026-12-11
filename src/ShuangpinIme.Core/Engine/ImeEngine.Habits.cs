@@ -16,6 +16,7 @@ public sealed partial class ImeEngine
     private string _habitText = "";
     private string _habitPinyin = "";
     private long _lastHabitCommitTimestamp;
+    private bool _habitBoundaryPending;
     private string? _spellingBeforeBackspace;
     private (string Text, string Pinyin)? _settledSentence;
     private CommitLearning? _lastCommitLearning;
@@ -50,6 +51,7 @@ public sealed partial class ImeEngine
     {
         _habitText = "";
         _habitPinyin = "";
+        _habitBoundaryPending = false;
         _settledSentence = null;
         _lastCommitLearning = null;
         _spellingBeforeBackspace = null;
@@ -65,6 +67,7 @@ public sealed partial class ImeEngine
         }
         _habitText = "";
         _habitPinyin = "";
+        _habitBoundaryPending = false;
     }
 
     public bool NotifyPostCommitBackspace()

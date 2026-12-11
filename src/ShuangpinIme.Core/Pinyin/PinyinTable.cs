@@ -2,7 +2,10 @@ using ShuangpinIme.Core.Models;
 
 namespace ShuangpinIme.Core.Pinyin;
 
-public sealed record SyllableSegmentation(string[] Syllables, string? TrailingPartial, string? ShapeFilter, bool IsShuangpin);
+public sealed record SyllableSegmentation(string[] Syllables, string? TrailingPartial, string? ShapeFilter, bool IsShuangpin)
+{
+    internal int FirstShuangpinSyllableLength { get; init; } = 2;
+}
 
 public static class PinyinTable
 {
@@ -154,6 +157,15 @@ public static class PinyinTable
         if (string.IsNullOrEmpty(rawInput)) return results;
 
         string input = rawInput.ToLowerInvariant();
+
+        // 兼容小鹤的「欧姆」简码 zmu，常规编码仍按双键切分。
+        if (input == "zmu" && scheme.IsBuiltIn && scheme.Id is "xiaohe" or "xiaohe_yx")
+        {
+            results.Add(new SyllableSegmentation(["ou", "mu"], null, null, IsShuangpin: true)
+            {
+                FirstShuangpinSyllableLength = 1
+            });
+        }
 
         // Special case: 3 or 4 chars in Xiaohe YinXing / Shape Assist mode -> 2-char Shuangpin + 1..2-char shape filter!
         if (allowShapeAssist && (input.Length == 3 || input.Length == 4))

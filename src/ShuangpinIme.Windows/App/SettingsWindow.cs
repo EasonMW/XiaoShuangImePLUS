@@ -49,6 +49,7 @@ internal enum SettingsAction
     ToggleChinesePunctuation,
     ToggleFullWidth,
     ToggleTraditional,
+    ToggleSymbolCandidates,
     CheckAppUpdate,
     ResetTypingStats,
     ToggleSentenceMemory,
@@ -881,11 +882,12 @@ internal sealed unsafe class SettingsWindow : IDisposable
         y = DrawToggleRow(g, x, y, w, s, th, "启用全局中文输入法", "关闭后仅作为双拼键盘提示工具使用", _host.Config.ImeEnabled, SettingsAction.ToggleImeEnabled, fBold, fSub);
 
         float cGap = 8f * s;
-        float cW = (w - cGap * 2) / 3f;
+        float cW = (w - cGap * 3) / 4f;
         float cH = 38f * s;
         DrawMiniSwitchChip(g, x, y, cW, cH, s, th, "中文标点", _host.Config.ChinesePunctuation, SettingsAction.ToggleChinesePunctuation, fNorm, true);
-        DrawMiniSwitchChip(g, x + cW + cGap, y, cW, cH, s, th, "全角字符", _host.Config.FullWidthMode, SettingsAction.ToggleFullWidth, fNorm, true);
+        DrawMiniSwitchChip(g, x + (cW + cGap), y, cW, cH, s, th, "全角字符", _host.Config.FullWidthMode, SettingsAction.ToggleFullWidth, fNorm, true);
         DrawMiniSwitchChip(g, x + (cW + cGap) * 2, y, cW, cH, s, th, "繁体输出", _host.Config.TraditionalChinese, SettingsAction.ToggleTraditional, fNorm, true);
+        DrawMiniSwitchChip(g, x + (cW + cGap) * 3, y, cW, cH, s, th, "拼音符号", _host.Config.SymbolCandidatesEnabled, SettingsAction.ToggleSymbolCandidates, fNorm, true);
         y += cH + 10f * s;
 
         string updateLabel = _host.IsCheckingUpdate
@@ -1288,6 +1290,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleChinesePunctuation: _host.ToggleChinesePunctuationFromSettings(); break;
             case SettingsAction.ToggleFullWidth: _host.ToggleFullWidthFromSettings(); break;
             case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
+            case SettingsAction.ToggleSymbolCandidates: _host.ToggleSymbolCandidates(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
             case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
             case SettingsAction.ToggleSentenceMemory: _host.ToggleSentenceMemory(); break;

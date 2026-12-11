@@ -31,6 +31,7 @@ internal sealed unsafe partial class ImeHostApp
         _engine.SentenceMemoryEnabled = _config.SentenceMemoryEnabled;
         _engine.AppHabitsEnabled = _config.AppHabitsEnabled;
         _engine.AdaptiveFuzzyEnabled = _config.AdaptiveFuzzyEnabled;
+        _engine.SymbolCandidatesEnabled = _config.SymbolCandidatesEnabled;
         _engine.FuzzyOverrides = _config.FuzzyOverrides;
     }
 
@@ -51,6 +52,13 @@ internal sealed unsafe partial class ImeHostApp
     {
         _config.AdaptiveFuzzyEnabled = !_config.AdaptiveFuzzyEnabled;
         ApplyHabitSettings();
+    }
+
+    public void ToggleSymbolCandidates()
+    {
+        _config.SymbolCandidatesEnabled = !_config.SymbolCandidatesEnabled;
+        ApplyHabitSettings();
+        RefreshCandidateWindow();
     }
 
     public void ToggleFuzzyPair(int index)
