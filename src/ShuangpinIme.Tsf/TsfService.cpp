@@ -131,6 +131,28 @@ DWORD ReadModifierFlags()
     return flags;
 }
 
+HWND ResolveContextWindow(ITfContext* context)
+{
+    if (context)
+    {
+        ComPtr<ITfContextView> view;
+        HWND hwnd = nullptr;
+        if (SUCCEEDED(context->GetActiveView(&view)) && view &&
+            SUCCEEDED(view->GetWnd(&hwnd)) && hwnd)
+            return hwnd;
+    }
+
+    if (HWND focused = GetFocus())
+        return focused;
+    if (HWND active = GetActiveWindow())
+        return active;
+
+    HWND foreground = GetForegroundWindow();
+    if (foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId())
+        return foreground;
+    return nullptr;
+}
+
 bool IsValidCaretRect(const RECT& rect)
 {
     return (rect.right > rect.left || rect.bottom > rect.top) &&
@@ -554,8 +576,11 @@ STDMETHODIMP Service::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM lPar
 {
     if (!eaten) return E_INVALIDARG;
     *eaten = FALSE;
-    if (secureMode_ || !IsCurrent(context))
+    if (secureMode_ || !context)
         return S_OK;
+
+    if (context != context_.Get())
+        Track(context);
 
     if (IsLeftShiftKey(key, lParam))
     {
@@ -575,6 +600,18 @@ STDMETHODIMP Service::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM lPar
 
     if (!online_)
     {
+        if (!pipe_.CanConnectNow())
+            return S_OK;
+        // Allow an immediate connect attempt on the first letter keystroke (e.g. right after
+        // switching into WeChat/Qt6 before the keepalive pulse fires). If the host is offline,
+        // OnKeyDown fails fast (<1ms) and passes the key through with *eaten = FALSE.
+        const DWORD flags = ReadModifierFlags();
+        const bool isPlainLetter = (flags & (Shift | Caps | Shortcut)) == 0 && key >= 'A' && key <= 'Z';
+        if (isPlainLetter)
+        {
+            *eaten = TRUE;
+            return S_OK;
+        }
         Pulse();
         return S_OK;
     }
@@ -603,17 +640,28 @@ STDMETHODIMP Service::OnKeyDown(ITfContext* context, WPARAM key, LPARAM, BOOL* e
 {
     if (!eaten) return E_INVALIDARG;
     *eaten = FALSE;
-    if (secureMode_ || !IsCurrent(context) || IsModifierKey(key))
+    if (secureMode_ || !context || IsModifierKey(key))
         return S_OK;
+
+    if (context != context_.Get())
+        Track(context);
 
     if (!online_)
     {
-        Pulse();
+        if (!pipe_.CanConnectNow())
+            return S_OK;
+        const DWORD flags = ReadModifierFlags();
+        const bool isPlainLetter = (flags & (Shift | Caps | Shortcut)) == 0 && key >= 'A' && key <= 'Z';
+        if (!isPlainLetter)
+        {
+            Pulse();
+            return S_OK;
+        }
+    }
+    else if (!CanTest(context, key))
+    {
         return S_OK;
     }
-
-    if (!CanTest(context, key))
-        return S_OK;
 
     const HRESULT hr = RequestEdit(context, Edit::Key, key, eaten);
     if (FAILED(hr))
@@ -867,10 +915,8 @@ void Service::FlushPendingCommitAck(ITfContext* context)
     const DWORD pendingAck = commitResult_;
     commitResult_ = 0;
 
-    ComPtr<ITfContextView> view;
-    HWND hwnd = nullptr;
-    if (FAILED(context->GetActiveView(&view)) || !view ||
-        FAILED(view->GetWnd(&hwnd)) || !hwnd)
+    HWND hwnd = ResolveContextWindow(context);
+    if (!hwnd)
         return;
 
     Request request{};
@@ -949,10 +995,8 @@ HRESULT Service::RunEdit(EditSession& session, TfEditCookie cookie)
     if (secureMode_ || session.Generation() != generation_ || !IsCurrent(session.Context()))
         return S_OK;
 
-    ComPtr<ITfContextView> view;
-    HWND hwnd = nullptr;
-    if (FAILED(session.Context()->GetActiveView(&view)) || !view ||
-        FAILED(view->GetWnd(&hwnd)) || !hwnd)
+    HWND hwnd = ResolveContextWindow(session.Context());
+    if (!hwnd)
         return S_OK;
 
     if (IsPasswordContext(session.Context(), cookie, hwnd))
@@ -1075,9 +1119,12 @@ bool Service::Sync(ITfContext* context, TfEditCookie cookie, HWND window, Comman
     }
     else if (!preedit.empty())
     {
+        const bool hadCaret = hasCaret_;
         if (WritePreedit(context, cookie, preedit))
         {
             MeasureCaret(context, cookie);
+            if (!hadCaret && hasCaret_)
+                Pulse();
         }
         else
         {
@@ -1248,32 +1295,48 @@ void Service::MeasureCaret(ITfContext* context, TfEditCookie cookie)
     if (!context) return;
 
     ComPtr<ITfContextView> view;
-    if (FAILED(context->GetActiveView(&view)) || !view)
-        return;
-
-    ComPtr<ITfRange> range;
-    if (composition_)
+    if (SUCCEEDED(context->GetActiveView(&view)) && view)
     {
-        composition_->GetRange(&range);
+        ComPtr<ITfRange> range;
+        if (composition_)
+        {
+            composition_->GetRange(&range);
+        }
+        else
+        {
+            TF_SELECTION selection{};
+            ULONG fetched = 0;
+            if (SUCCEEDED(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) &&
+                fetched > 0 && selection.range)
+                range.Attach(selection.range);
+        }
+
+        if (range)
+        {
+            RECT rect{};
+            BOOL clipped = FALSE;
+            const HRESULT hr = view->GetTextExt(cookie, range.Get(), &rect, &clipped);
+            if (SUCCEEDED(hr) && IsValidCaretRect(rect))
+            {
+                caret_ = rect;
+                hasCaret_ = true;
+                return;
+            }
+        }
     }
-    else
-    {
-        TF_SELECTION selection{};
-        ULONG fetched = 0;
-        if (SUCCEEDED(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) &&
-            fetched > 0 && selection.range)
-            range.Attach(selection.range);
-    }
 
-    if (!range) return;
-
-    RECT rect{};
-    BOOL clipped = FALSE;
-    const HRESULT hr = view->GetTextExt(cookie, range.Get(), &rect, &clipped);
-    if (SUCCEEDED(hr) && IsValidCaretRect(rect))
+    // Fallback for CUAS / Qt6 / Win32 editors where GetTextExt returns TS_E_NOLAYOUT or empty rect.
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &gti) && gti.hwndCaret)
     {
-        caret_ = rect;
-        hasCaret_ = true;
+        RECT rect = gti.rcCaret;
+        MapWindowPoints(gti.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+        if (IsValidCaretRect(rect))
+        {
+            caret_ = rect;
+            hasCaret_ = true;
+        }
     }
 }
 

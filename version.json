@@ -1,5 +1,5 @@
 {
-  "version": "3.2.0",
+  "version": "3.2.1",
   "releaseDate": "2026-12-11",
-  "notes": "正式上线 Windows TSF 原生输入法（Phase 2 + Phase 3）：安装包支持管理员模式自动注册/卸载 x64 & x86 TSF 组件，安装后即可用系统原生 Win+Space 无缝切换其他输入法并实现全软件光标精准跟随，同时保留免提权兼容模式兜底；补齐 TSF 下左 Shift 独立中英切换与中文标点/全角映射，启动时自动识别 TSF 状态。"
+  "notes": "修复微信 PC（WeChat 4.0 Qt6）与 CUAS 应用中 TSF 无法输入或候选窗不显示的问题：新增 GetWnd 空句柄回退（GetFocus/GetActiveWindow/同线程前台窗）、按键时自动追踪新上下文并首键即时连接、GetTextExt 无布局时回退 GetGUIThreadInfo 光标与候选窗锚点显示。"
 }

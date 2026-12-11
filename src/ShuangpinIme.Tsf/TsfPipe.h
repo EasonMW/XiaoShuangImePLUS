@@ -51,6 +51,7 @@ public:
 
     bool Exchange(const Request& request, Reply& reply);
     void Close();
+    bool CanConnectNow() const { return pipe_ != INVALID_HANDLE_VALUE || GetTickCount64() >= retryAt_; }
 
 private:
     bool Open();

@@ -480,7 +480,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         RECT tsfWork = default;
         if (_useTsf)
         {
-            shouldShow = shouldShow && _tsfCaret is { } && _tsfSession is not null && _tsfPending is null;
+            shouldShow = shouldShow && _tsfSession is not null && _tsfPending is null;
             if (_tsfCaret is { } anchor)
                 tsfWork = GetWorkAreaForPoint(anchor.Left, anchor.Top);
         }
@@ -494,22 +494,30 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
         bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
         var (w, h) = shouldShow && scale > 0 ? _candRenderer.Measure(state, scale, showShape) : (0, 0);
-        if (_useTsf && shouldShow && _tsfCaret is { } caret)
+        if (_useTsf && shouldShow)
         {
-            int availableWidth = tsfWork.Right - tsfWork.Left - 16;
-            if (w > availableWidth && availableWidth > 0)
+            if (_tsfCaret is { } caret)
             {
-                scale *= (float)availableWidth / w;
-                (w, h) = _candRenderer.Measure(state, scale, showShape);
+                int availableWidth = tsfWork.Right - tsfWork.Left - 16;
+                if (w > availableWidth && availableWidth > 0)
+                {
+                    scale *= (float)availableWidth / w;
+                    (w, h) = _candRenderer.Measure(state, scale, showShape);
+                }
+                int y = caret.Bottom + 6;
+                if (y + h > tsfWork.Bottom) y = caret.Top - h - 6;
+                shouldShow = w > 0 && w <= availableWidth && h > 0 &&
+                             y >= tsfWork.Top && y + h <= tsfWork.Bottom;
+                if (shouldShow)
+                {
+                    _candX = Math.Clamp(caret.Left, tsfWork.Left + 8, tsfWork.Right - w - 8);
+                    _candY = y;
+                }
             }
-            int y = caret.Bottom + 6;
-            if (y + h > tsfWork.Bottom) y = caret.Top - h - 6;
-            shouldShow = w > 0 && w <= availableWidth && h > 0 &&
-                         y >= tsfWork.Top && y + h <= tsfWork.Bottom;
-            if (shouldShow)
+            else if (!_candVisible)
             {
-                _candX = Math.Clamp(caret.Left, tsfWork.Left + 8, tsfWork.Right - w - 8);
-                _candY = y;
+                // Fallback for Qt6/WeChat/CUAS editors when GetTextExt has not reported a caret rect yet.
+                (_candX, _candY) = GetCandidateAnchorPosition(w, h);
             }
         }
 
