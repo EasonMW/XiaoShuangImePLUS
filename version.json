@@ -1,5 +1,5 @@
 {
-  "version": "3.2.2",
+  "version": "3.2.3",
   "releaseDate": "2026-12-11",
-  "notes": "修复 TSF 模式下打一个字母即卡住并导致目标应用高 CPU 的死循环 Bug：保活脉冲与布局回调中若行内预编辑文本未变化，不再重复调用 SetText/SetSelection 触发 OnLayoutChange 死循环。"
+  "notes": "彻底修复经典记事本、桌面重命名、微信/企业微信（Win32 Edit / Qt6 / CUAS）在 TSF 模式下打一个字母后卡住的问题：阻断 Edit::Pulse 写锁触发 OnLayoutChange 的死循环、移除 WritePreedit 多余 SetSelection、补齐 TF_E_SYNCHRONOUS 异步降级；安装包新增 TSF DLL 改名旁路替换（无需重启即可立即生效），托盘待机提示优化为「待机中·Win+Space切换」。"
 }

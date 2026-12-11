@@ -718,7 +718,10 @@ STDMETHODIMP Service::OnCompositionTerminated(TfEditCookie cookie, ITfCompositio
 
 STDMETHODIMP Service::OnLayoutChange(ITfContext* context, TfLayoutCode code, ITfContextView*)
 {
-    if (IsCurrent(context) && (code == TF_LC_CHANGE || code == TF_LC_CREATE) &&
+    // Never pulse re-entrantly from our own edit session or when we already have a valid caret,
+    // otherwise Win32 Edit / CUAS fires OnLayoutChange on every TF_ES_READWRITE Pulse in an infinite loop!
+    if (!inEditSession_ && !hasCaret_ && IsCurrent(context) &&
+        (code == TF_LC_CHANGE || code == TF_LC_CREATE) &&
         (inlineLength_ > 0 || wantLayout_))
     {
         Pulse();
@@ -977,15 +980,34 @@ HRESULT Service::RequestEdit(ITfContext* context, Edit action, WPARAM key, BOOL*
         ? (TF_ES_SYNC | TF_ES_READWRITE)
         : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
     HRESULT sessionHr = S_OK;
-    const HRESULT hr = context->RequestEditSession(clientId_, session, flags, &sessionHr);
-    if (eaten)
+    HRESULT hr = context->RequestEditSession(clientId_, session, flags, &sessionHr);
+
+    // WeChat 4.0 / WeCom (Qt6 / CUAS) frequently reject TF_ES_SYNC with TF_E_SYNCHRONOUS
+    // once an active composition is open. Fall back to TF_ES_ASYNCDONTCARE so keystrokes
+    // are queued and processed instead of silently dropped and freezing on the first letter.
+    if (action == Edit::Key && (hr == TF_E_SYNCHRONOUS || hr == TS_E_NOLOCK))
+    {
+        const bool shouldEatAsync = inlineLength_ > 0 ||
+            (key >= 'A' && key <= 'Z') ||
+            (wantLayout_ && key >= '1' && key <= '9');
+        sessionHr = S_OK;
+        hr = context->RequestEditSession(clientId_, session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &sessionHr);
+        if (eaten)
+            *eaten = (shouldEatAsync && SUCCEEDED(hr) && SUCCEEDED(sessionHr)) ? TRUE : FALSE;
+    }
+    else if (eaten)
+    {
         *eaten = (SUCCEEDED(hr) && SUCCEEDED(sessionHr) && session->Eaten()) ? TRUE : FALSE;
+    }
+
     session->Release();
     return SUCCEEDED(hr) ? sessionHr : hr;
 }
 
 HRESULT Service::RunEdit(EditSession& session, TfEditCookie cookie)
 {
+    struct EditGuard { bool& flag; EditGuard(bool& f) : flag(f) { flag = true; } ~EditGuard() { flag = false; } } guard(inEditSession_);
+
     if (session.Action() == Edit::Cancel)
     {
         CancelInline(session.Context(), cookie, session.CancelComposition());
@@ -1177,6 +1199,8 @@ bool Service::WritePreedit(ITfContext* context, TfEditCookie cookie, std::wstrin
     if (FAILED(range->SetText(cookie, 0, text.data(), static_cast<LONG>(text.size()))))
         return false;
 
+    composition_->ShiftEnd(cookie, range.Get());
+
     if (attribute_ != TF_INVALID_GUIDATOM)
     {
         ComPtr<ITfProperty> prop;
@@ -1187,17 +1211,6 @@ bool Service::WritePreedit(ITfContext* context, TfEditCookie cookie, std::wstrin
             attr.lVal = static_cast<LONG>(attribute_);
             prop->SetValue(cookie, range.Get(), &attr);
         }
-    }
-
-    ComPtr<ITfRange> caretRange;
-    if (SUCCEEDED(range->Clone(&caretRange)) && caretRange)
-    {
-        caretRange->Collapse(cookie, TF_ANCHOR_END);
-        TF_SELECTION selection{};
-        selection.range = caretRange.Get();
-        selection.style.ase = TF_AE_NONE;
-        selection.style.fInterimChar = FALSE;
-        context->SetSelection(cookie, 1, &selection);
     }
 
     std::wmemcpy(inlineText_.data(), text.data(), text.size());

@@ -366,7 +366,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
     private string BuildTrayTip()
     {
-        string mode = _useTsf && _tsfSession is null ? "TSF 未激活" : !_config.ImeEnabled
+        string mode = _useTsf && _tsfSession is null ? "待机中·Win+Space切换" : !_config.ImeEnabled
             ? "已暂停"
             : (!_engine.IsChineseMode
                 ? "英文"
