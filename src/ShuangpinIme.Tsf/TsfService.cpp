@@ -1148,6 +1148,12 @@ bool Service::WritePreedit(ITfContext* context, TfEditCookie cookie, std::wstrin
     if (!context || text.size() > TextLimit)
         return false;
 
+    // Never rewrite unchanged preedit text: calling SetText/SetSelection on every keepalive
+    // or OnLayoutChange Pulse triggers an infinite OnLayoutChange -> Pulse -> WritePreedit loop.
+    if (composition_ && inlineLength_ == text.size() &&
+        std::wmemcmp(inlineText_.data(), text.data(), text.size()) == 0)
+        return true;
+
     if (!composition_)
     {
         ComPtr<ITfInsertAtSelection> inserter;
