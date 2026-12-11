@@ -46,6 +46,35 @@ void ReleaseTimerWindowClass()
     ReleaseSRWLockExclusive(&gTimerClassLock);
 }
 
+bool IsLeftShiftKey(WPARAM key, LPARAM lParam)
+{
+    if (key == VK_LSHIFT) return true;
+    if (key != VK_SHIFT) return false;
+    const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFF);
+    return scanCode != 0 && MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK_EX) == VK_LSHIFT;
+}
+
+bool IsChinesePunctuationKey(WPARAM key, bool shift)
+{
+    switch (key)
+    {
+    case VK_OEM_COMMA:
+    case VK_OEM_PERIOD:
+    case VK_OEM_1:
+    case VK_OEM_2:
+    case VK_OEM_3:
+    case VK_OEM_4:
+    case VK_OEM_5:
+    case VK_OEM_6:
+    case VK_OEM_7:
+    case VK_OEM_MINUS:
+    case VK_OEM_PLUS:
+        return true;
+    default:
+        return shift && (key == '1' || key == '4' || key == '6' || key == '8' || key == '9' || key == '0');
+    }
+}
+
 bool IsSentenceBoundaryKey(WPARAM key, bool shift)
 {
     if (key == VK_RETURN) return true;
@@ -510,6 +539,7 @@ STDMETHODIMP Service::OnSetFocus(BOOL foreground)
         }
         canRollbackCommit_ = false;
         hasActiveSentence_ = false;
+        lshiftDownAlone_ = false;
         pipe_.Close();
         UpdateMode(false, chinese_);
     }
@@ -520,11 +550,22 @@ STDMETHODIMP Service::OnSetFocus(BOOL foreground)
     return S_OK;
 }
 
-STDMETHODIMP Service::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM, BOOL* eaten)
+STDMETHODIMP Service::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM lParam, BOOL* eaten)
 {
     if (!eaten) return E_INVALIDARG;
     *eaten = FALSE;
-    if (secureMode_ || !IsCurrent(context) || IsModifierKey(key))
+    if (secureMode_ || !IsCurrent(context))
+        return S_OK;
+
+    if (IsLeftShiftKey(key, lParam))
+    {
+        if ((lParam & 0x40000000) == 0 && (ReadModifierFlags() & Shortcut) == 0)
+            lshiftDownAlone_ = true;
+        return S_OK;
+    }
+
+    lshiftDownAlone_ = false;
+    if (IsModifierKey(key))
         return S_OK;
 
     // Any non-Backspace key (including cursor movement like Left/Right/Up/Down/Home/End)
@@ -542,10 +583,19 @@ STDMETHODIMP Service::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM, BOO
     return S_OK;
 }
 
-STDMETHODIMP Service::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* eaten)
+STDMETHODIMP Service::OnTestKeyUp(ITfContext* context, WPARAM key, LPARAM lParam, BOOL* eaten)
 {
     if (!eaten) return E_INVALIDARG;
     *eaten = FALSE;
+    if (!secureMode_ && IsCurrent(context) && lshiftDownAlone_ && IsLeftShiftKey(key, lParam))
+    {
+        lshiftDownAlone_ = false;
+        if (online_)
+        {
+            toggle_ = true;
+            Pulse();
+        }
+    }
     return S_OK;
 }
 
@@ -773,6 +823,7 @@ void Service::Track(ITfContext* context)
     wantLayout_ = false;
     canRollbackCommit_ = false;
     hasActiveSentence_ = false;
+    lshiftDownAlone_ = false;
     commitResult_ = 0;
 
     // Close the pipe on every context switch so the host resets session state
@@ -853,6 +904,7 @@ void Service::Disconnect()
     wantLayout_ = false;
     canRollbackCommit_ = false;
     hasActiveSentence_ = false;
+    lshiftDownAlone_ = false;
     foreground_ = false;
     commitResult_ = 0;
     pipe_.Close();
@@ -1256,9 +1308,9 @@ bool Service::CanTest(ITfContext* context, WPARAM key) const
     if (shortcut)
         return false;
 
-    // Allow post-commit punctuation/Enter (including Shift+! / ? / :) to notify the host
-    // to settle the habit sentence while still passing through (eaten=false) to the editor.
-    if (hasActiveSentence_ && IsSentenceBoundaryKey(key, shift))
+    // Allow Chinese punctuation keys (mapped by host when ChinesePunctuation/FullWidth is enabled,
+    // or passed through with eaten=false otherwise) and post-commit sentence boundary keys.
+    if (IsChinesePunctuationKey(key, shift) || (hasActiveSentence_ && IsSentenceBoundaryKey(key, shift)))
         return true;
 
     if (shift)

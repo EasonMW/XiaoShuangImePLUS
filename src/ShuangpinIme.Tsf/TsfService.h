@@ -134,6 +134,7 @@ private:
     bool timerClassAcquired_ = false;
     bool canRollbackCommit_ = false;
     bool hasActiveSentence_ = false;
+    bool lshiftDownAlone_ = false;
     DWORD commitResult_ = 0;
 };
 }

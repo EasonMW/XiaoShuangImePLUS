@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using ShuangpinIme.Core.Models;
+using ShuangpinIme.Core.Text;
 using static ShuangpinIme.Windows.Native.Win32;
 
 namespace ShuangpinIme.Windows.App;
@@ -169,9 +170,30 @@ internal sealed partial class ImeHostApp
 
         if (!composing)
         {
-            if (key == VK_BACK) _engine.NotifyPostCommitBackspace();
-            if (key != VK_BACK) _engine.EndHabitSentence();
+            if (key == VK_BACK)
+            {
+                _engine.NotifyPostCommitBackspace();
+                _engine.DismissAssociation();
+                return false;
+            }
+
+            _engine.EndHabitSentence();
             _engine.DismissAssociation();
+
+            char? ascii = TryMapVkToAscii(key, shift);
+            if (ascii is { } ch)
+            {
+                if (_config.ChinesePunctuation && _textTransform.MapChinesePunctuation(ch) is { } cnPunct)
+                {
+                    _tsfPending = new TsfSelection(-2, 0, cnPunct, false);
+                    return true;
+                }
+                if (_config.FullWidthMode && (ch == ' ' || (ch >= 0x21 && ch <= 0x7E)))
+                {
+                    _tsfPending = new TsfSelection(-2, 0, TextTransform.ToFullWidth(ch.ToString()), false);
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -220,6 +242,7 @@ internal sealed partial class ImeHostApp
         if (_tsfPending is not { Sent: true } pending) return;
         _tsfPending = null;
         if (!inserted) { _engine.ResetInputContext(); return; }
+        if (pending.Index == -2) return;
         if (pending.Index < 0) { _engine.CommitRawEnglish(); return; }
 
         var state = _engine.GetViewState();

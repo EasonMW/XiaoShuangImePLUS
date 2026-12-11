@@ -56,6 +56,10 @@ jobs:
       - name: Publish Windows Native AOT
         run: dotnet publish src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj -c Release -r win-x64
 
+      - name: Build Windows TSF COM DLLs (x64 & x86)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File src/ShuangpinIme.Tsf/build-tsf.ps1 -Arch all
+
       - name: Build Inno Setup Installer
         shell: pwsh
         run: |

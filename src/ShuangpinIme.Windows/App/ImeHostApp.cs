@@ -377,7 +377,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                     InputMode.WubiAndPinyin => "五+拼",
                     _ => "中文"
                 });
-        string flags = (_config.TraditionalChinese ? "·繁" : "·简")
+        string flags = (_useTsf && _tsfSession is not null ? "·TSF" : "")
+                     + (_config.TraditionalChinese ? "·繁" : "·简")
                      + (_config.FullWidthMode ? "·全角" : "")
                      + (_config.ChinesePunctuation ? "" : "·英标");
         return $"小双输入法 [{mode}{flags}] - {_engine.ActiveScheme.Name}";

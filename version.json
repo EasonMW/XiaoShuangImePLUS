@@ -1,5 +1,5 @@
 {
-  "version": "3.1.0",
+  "version": "3.2.0",
   "releaseDate": "2026-12-11",
-  "notes": "新增拼音直接输入常见特殊符号（如 oumu→Ω、sheshidu→℃、duihao→✓、pai→π、jiantou→→←↑↓↔，支持首页「符号」徽章与开关切换）；同步加入 Windows TSF 原生光标跟随 Phase 1 基础架构（--tsf 模式与 x64/x86 COM DLL 构建注册脚本，默认仍保持免提权稳定模式）；修复 Android 个人词库清空回写、分号键双拼、符号页半角逗号与展开栏跨页翻页。"
+  "notes": "正式上线 Windows TSF 原生输入法（Phase 2 + Phase 3）：安装包支持管理员模式自动注册/卸载 x64 & x86 TSF 组件，安装后即可用系统原生 Win+Space 无缝切换其他输入法并实现全软件光标精准跟随，同时保留免提权兼容模式兜底；补齐 TSF 下左 Shift 独立中英切换与中文标点/全角映射，启动时自动识别 TSF 状态。"
 }
