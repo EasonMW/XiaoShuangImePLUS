@@ -1,5 +1,5 @@
 {
-  "version": "3.3.1",
+  "version": "3.4.0",
   "releaseDate": "2026-12-14",
-  "notes": "免提权模式全面升级四级无注入光标跟随（Win32 + MSAA OBJID_CARET + UI Automation TextPattern2/TextPattern + 输入框外沿兜底），覆盖记事本、Chrome、VS Code、微信/企业微信等现代应用；修复连续打字与联想态时候选窗位置锁定不随光标移动的问题。"
+  "notes": "正式上线本地离线语音听写（SenseVoice）与手机麦克风联动（含安卓 0.6.0 锁屏保活 App）：支持智能混合触发、不限时分段识别、去直流/自动增益与首尾补静音防漏首字、自定义语音模糊纠错词表，并采用无痕剪贴板粘贴彻底解决微信 Qt6 标点吞字问题。"
 }

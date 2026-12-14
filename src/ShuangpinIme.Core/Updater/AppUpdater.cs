@@ -184,7 +184,7 @@ public static class AppUpdater
             {
                 ct.ThrowIfCancellationRequested();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromMinutes(3));
+                timeout.CancelAfter(TimeSpan.FromMinutes(10));
                 try
                 {
                     using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

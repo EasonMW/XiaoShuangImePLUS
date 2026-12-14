@@ -205,6 +205,24 @@ public sealed class AppConfig
     [JsonPropertyName("imeEnabled")]
     public bool ImeEnabled { get; set; } = true;
 
+    [JsonPropertyName("voiceModifiers")]
+    public uint VoiceModifiers { get; set; } = 3;
+
+    [JsonPropertyName("voiceKey")]
+    public uint VoiceKey { get; set; } = 'V';
+
+    public int LenovoWebKeyMode { get; set; }
+    public int VoiceSource { get; set; }
+    public string VoiceDevice { get; set; } = "";
+    public int VoiceTrigger { get; set; } = 2;
+    public int VoiceHoldMs { get; set; } = 300;
+    public int VoiceSeconds { get; set; }
+    public bool VoiceSplit { get; set; } = true;
+    public bool VoicePunctuation { get; set; } = true;
+    public bool VoiceInsert { get; set; } = true;
+    public bool VoiceOverlay { get; set; } = true;
+    public bool VoiceCorrection { get; set; } = true;
+
     [JsonPropertyName("showHud")]
     public bool ShowHud { get; set; } = true;
 

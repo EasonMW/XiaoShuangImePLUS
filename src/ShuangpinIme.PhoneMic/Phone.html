@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小双 · 手机麦克风授权</title>
+<style>body{font:17px system-ui;max-width:32rem;margin:2rem auto;padding:0 1rem}button{padding:.6rem;font:inherit}p{line-height:1.5}</style>
+<h1>手机麦克风</h1>
+<p>授权后请保持此页面在前台。电脑按下听写快捷键才会发送音频，录音时长由电脑设置控制，声音不上传云端。切出页面或点停止可断开。</p>
+<button id="start">授权麦克风并待命</button> <button id="stop" disabled>断开</button>
+<p id="status" role="status"></p>
+<script>
+const $=id=>document.getElementById(id);let pair=location.hash.slice(1);
+history.replaceState(null,'',location.pathname);
+let mic,ctx,worklet,source,token='',take='',closed=false,queue=0,tail=Promise.resolve();
+function stop(message='已断开，请重新扫码') {
+  if(closed)return;closed=true;take='';
+  mic?.getTracks().forEach(t=>t.stop());source?.disconnect();worklet?.disconnect();ctx?.close().catch(()=>{});
+  if(token)fetch('/phone/stop',{method:'POST',headers:{'X-Mic-Key':token},keepalive:true}).catch(()=>{});
+  $('stop').disabled=true;$('start').disabled=true;$('status').textContent=message;
+}
+$('stop').onclick=()=>stop();addEventListener('pagehide',()=>stop());
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+async function poll(){
+  while(!closed){
+    const r=await fetch(take?'/phone/state':'/phone/state?wait=1',{headers:{'X-Mic-Key':token},signal:AbortSignal.timeout(4500)});
+    if(!r.ok)throw Error('连接已结束');
+    const data=await r.text();if(closed)return;
+    const next=data==='idle'?'':data;
+    if(next!==take){
+      take=next;worklet.port.postMessage({take});mic.getAudioTracks()[0].enabled=!!take;
+    }
+    $('status').textContent=take?'正在通过手机录音':'已配对。在电脑输入框按听写快捷键开始录音。';
+    if(take)await delay(65);
+  }
+}
+$('start').onclick=async()=>{
+  if(!navigator.mediaDevices?.getUserMedia){$('status').textContent='手机浏览器需要信任电脑的 HTTPS 证书。';return;}
+  if(!/^[0-9A-F]{48}$/.test(pair)){$('status').textContent='请从电脑重新扫码。';return;}
+  $('start').disabled=true;$('stop').disabled=false;
+  try{
+    const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)throw Error('此浏览器不支持 Web Audio。');
+    ctx=new Audio();await ctx.resume();
+    if(!ctx.audioWorklet)throw Error('此浏览器不支持 AudioWorklet。');
+    const nextMic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1},video:false});
+    if(closed||document.hidden){nextMic.getTracks().forEach(t=>t.stop());stop();return;}
+    mic=nextMic;mic.getAudioTracks()[0].enabled=false;
+    await ctx.audioWorklet.addModule('/pcm-worklet.js');if(closed)return;
+    worklet=new AudioWorkletNode(ctx,'pcm-sender',{channelCount:1,channelCountMode:'explicit'});
+    source=ctx.createMediaStreamSource(mic);source.connect(worklet);worklet.connect(ctx.destination);
+    const claim=await fetch('/phone/claim',{method:'POST',headers:{'X-Pair-Key':pair},signal:AbortSignal.timeout(4500)});
+    pair='';if(!claim.ok)throw Error('配对码已过期或已使用，请重新扫码。');
+    token=await claim.text();if(closed)return;
+    worklet.port.onmessage=({data})=>{
+      if(closed||data.take!==take||!take)return;
+      if(queue>=8){stop('连接过慢，已断开。');return;}
+      queue++;tail=tail.then(async()=>{
+        if(closed||data.take!==take)return;
+        const r=await fetch('/phone/audio',{method:'POST',headers:{'X-Mic-Key':token,'X-Take-Id':data.take,'Content-Type':'application/octet-stream'},body:data.bytes,signal:AbortSignal.timeout(4500)});
+        if(!r.ok&&r.status!==409)throw Error('音频连接已断开。');
+      }).catch(e=>stop(e.message)).finally(()=>queue--);
+    };
+    await poll();
+  }catch(e){stop(e.name==='NotAllowedError'?'没有麦克风权限，请重新扫码并授权。':e.message);}
+};
+</script></html>

@@ -267,8 +267,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         SyncSystemImeMode();
         if (_useTsf)
             StartTsfHost();
-        else
-            InstallKeyboardHook();
+        if (!_useTsf || VoiceInstalled) InstallKeyboardHook();
+        InstallVoiceHooks();
         _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         _focusHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         RedrawHud();
@@ -1133,6 +1133,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
             AppendMenuW(menu, MF_STRING | (_config.ShowHud ? MF_CHECKED : MF_UNCHECKED), CmdToggleHudVisible, "开启键盘提示 (Ctrl+Alt+P)");
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
             AppendMenuW(menu, MF_STRING, CmdOpenSettings, "打开设置中心...");
+            if (MicInstalled)
+                AppendMenuW(menu, MF_STRING, CmdPhoneMic, "手机麦克风...");
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
             AppendMenuW(menu, MF_STRING, CmdExit, "退出小双输入法");
 
@@ -1211,6 +1213,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 break;
             case CmdToggleHudVisible: ToggleHudVisible(); break;
             case CmdExit: DestroyWindow(_hudHwnd); break;
+            case CmdPhoneMic: OpenPhoneMic(); break;
         }
     }
 
@@ -1364,6 +1367,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 RefreshCandidateWindow();
                 return 0;
 
+            case WM_APP + 92:
+                HandleVoiceAction((int)wParam);
+                return 0;
             case WM_HOTKEY:
             {
                 int id = (int)wParam;
@@ -1373,6 +1379,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 else if (id == HotkeyTogglePunctuation) ToggleChinesePunctuationFromSettings();
                 else if (id == HotkeyToggleFullWidth) ToggleFullWidthFromSettings();
                 else if (id == HotkeyToggleTraditional) ToggleTraditionalFromSettings();
+
                 return 0;
             }
 
@@ -1390,6 +1397,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
             }
 
             case WM_TIMER:
+                if (wParam == WebKeyTimer) { CheckWebKeyTimeout(Environment.TickCount64); return 0; }
+                if (wParam == 107) { TickVoiceOverlay(); return 0; }
                 if (wParam == TimerAutoHideHud)
                 {
                     KillTimer(hwnd, TimerAutoHideHud);
@@ -1410,6 +1419,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 else if (wParam == TimerSystemIme)
                 {
                     SyncSystemImeMode();
+                    if (VoiceTesting) _settingsWindow.RedrawIfVisible();
                     _engine.SettleIdleHabitSentence();
                     AutoSaveUserDictIfNeeded();
                 }
@@ -1443,6 +1453,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
             case WM_DESTROY:
                 _shutdown.Cancel();
+                StopPhoneMic();
                 KillTimer(hwnd, TimerDictUpdate);
                 KillTimer(hwnd, TimerAppUpdate);
                 KillTimer(hwnd, TimerSystemIme);
@@ -1452,6 +1463,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 _engine.EndHabitSentence();
                 _lexicon.SaveUserDict(_userDictPath);
                 _stats.SaveIfDirty(_statsPath, force: true);
+                UninstallVoiceHooks();
                 UninstallKeyboardHook();
                 UnregisterGlobalHotkeys();
                 RemoveTrayIcon();
@@ -1542,6 +1554,13 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
 
         bool isDown = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
         bool isUp = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+        if ((isDown || isUp) && FilterWebKey(kb.vkCode, isDown)) return 1;
+        if ((isDown || isUp) && HandleVoiceKey(kb.vkCode, isDown))
+        {
+            _lShiftDownAlone = false;
+            return 1;
+        }
+        if (_useTsf) return CallNextHookEx(_hHook, nCode, wParam, lParam);
         if (isDown || (isUp && kb.vkCode == VK_LSHIFT))
             RefreshInputTarget();
 
@@ -1760,6 +1779,12 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     {
         var target = GetInputTarget();
         if (target == _inputTarget) return false;
+        if (Dictating || _pendingText != null)
+        {
+            _voiceTargetChanged = true;
+            if (_pendingText != null) { _pendingText = null; VoiceNotice("已取消上屏"); }
+            if (Dictating) PostMessageW(_hudHwnd, WM_APP + 92, 2, 0);
+        }
 
         _inputTarget = target;
         _candAnchorDirty = true;
@@ -1865,7 +1890,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         catch { return new AppConfig(); }
     }
 
-    private void SaveConfig()
+    private void SaveConfig() => TrySaveConfig();
+
+    private bool TrySaveConfig()
     {
         try
         {
@@ -1874,8 +1901,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
             _config.WindowX = _hudX;
             _config.WindowY = _hudY;
             File.WriteAllText(_configPath, JsonSerializer.Serialize(_config, CoreJsonContext.Default.AppConfig));
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -2244,6 +2272,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     public void Dispose()
     {
         _shutdown.Cancel();
+        StopPhoneMic();
+        ReleaseVoice();
+        UninstallVoiceHooks();
         UninstallKeyboardHook();
         RemoveInputFocusHooks();
         RemoveTrayIcon();

@@ -14,6 +14,10 @@ internal enum SettingsAction
     None,
     Close,
     SwitchTab,
+    MicCommand,
+    EditVoiceKey,
+    ResetVoiceKey,
+    VoiceOption,
     SelectInputMode,
     SelectScheme,
     ToggleAutoHideHud,
@@ -82,7 +86,7 @@ internal readonly struct SettingsHit
         y >= Bounds.Y && y <= Bounds.Y + Bounds.Height;
 }
 
-internal sealed unsafe class SettingsWindow : IDisposable
+internal sealed unsafe partial class SettingsWindow : IDisposable
 {
     private const string ClassName = "XiaoShuangSettingsWndClass";
     private const int BaseW = 768;
@@ -122,7 +126,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
     public bool IsVisible => _hwnd != 0 && _isVisible;
 
-    private static readonly string[] TabNames = ["输入方案", "智能习惯", "主题与美化", "键盘提示窗", "打字评分", "词库与更新", "系统与常规"];
+    private static readonly string[] TabNames = ["输入方案", "智能习惯", "主题与美化", "键盘提示窗", "打字评分", "词库与更新", "系统与常规", "语音输入"];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
     [
         (InputMode.HybridShuangpinAndQuanpin, "双拼 + 全拼混输", "同时支持双拼与全拼"),
@@ -160,6 +164,12 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
     public void Show()
     {
+        if (_activeTab == 7)
+        {
+            _devices = ImeHostApp.VoiceDevices();
+            _host.GetVoiceCorrections(forceReload: true);
+            if (_voiceSubTab == 2 && _host.MicInstalled) _host.EnsureMic();
+        }
         if (_hwnd == 0)
         {
             if (!_classRegistered)
@@ -259,6 +269,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
         if (_hwnd != 0)
         {
             _isVisible = false;
+            EndVoiceEdit();
+            if (_activeTab == 7) _host.PauseMicDiscovery();
             ShowWindow(_hwnd, SW_HIDE);
         }
     }
@@ -355,7 +367,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
             // Sidebar tabs
             float tabY = 76f * s;
-            for (int i = 0; i < TabNames.Length; i++)
+            int tabCount = TabNames.Length - (_host.VoiceInstalled || _host.MicInstalled ? 0 : 1);
+            for (int i = 0; i < tabCount; i++)
             {
                 bool active = i == _activeTab;
                 var tr = new RectF(12f * s, tabY + i * 38f * s, sideW - 24f * s, 33f * s);
@@ -384,6 +397,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 case 3: DrawHudTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
                 case 4: DrawStatsTab(g, cx, cy, cw, s, th, fBrand, fSection, fItemBold, fItem, fSub, fStat); break;
                 case 5: DrawLexiconTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub, fStat); break;
+                case 7: DrawMicTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
                 default: DrawSystemTab(g, cx, cy, cw, s, th, fSection, fItemBold, fItem, fSub); break;
             }
 
@@ -1158,6 +1172,18 @@ internal sealed unsafe class SettingsWindow : IDisposable
     {
         switch (msg)
         {
+            case WM_APP + 91:
+                if (_recordKey && GetForegroundWindow() == hwnd)
+                {
+                    _recordKey = false;
+                    if ((int)wParam != VK_ESCAPE) BindVoiceKey((uint)lParam, (uint)wParam);
+                    Redraw();
+                }
+                return 0;
+            case 0x0008: // WM_KILLFOCUS
+                _recordKey = false; _pendingModifier = 0;
+                Redraw();
+                break;
             case WM_ERASEBKGND:
                 return 1;
             case WM_PAINT:
@@ -1255,10 +1281,29 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
     private void ExecuteHit(SettingsHit hit)
     {
+        _pendingModifier = 0;
+        if (hit.Action != SettingsAction.EditVoiceKey) _recordKey = false;
+        _keyFeedback = null;
         switch (hit.Action)
         {
             case SettingsAction.Close: Hide(); return;
-            case SettingsAction.SwitchTab: _activeTab = hit.IntVal; break;
+            case SettingsAction.SwitchTab:
+                if (_activeTab == 7 && hit.IntVal != 7) { EndVoiceEdit(); _host.PauseMicDiscovery(); }
+                if (hit.IntVal == 7) _voiceSubTab = 0;
+                _activeTab = hit.IntVal;
+                if (_activeTab == 7)
+                {
+                    _devices = ImeHostApp.VoiceDevices();
+                    _host.GetVoiceCorrections(forceReload: true);
+                    if (_voiceSubTab == 2 && _host.MicInstalled) _host.EnsureMic();
+                }
+                break;
+            case SettingsAction.EditVoiceKey: _recordKey = !_recordKey; break;
+            case SettingsAction.ResetVoiceKey: BindVoiceKey(MOD_CONTROL | MOD_ALT, 'V'); break;
+            case SettingsAction.VoiceOption: ChangeVoiceOption(hit.IntVal); break;
+            case SettingsAction.MicCommand:
+                _host.SendMicCommand(MicCommands[hit.IntVal]);
+                break;
             case SettingsAction.SelectInputMode: _host.SetInputModeFromSettings((InputMode)hit.IntVal); break;
             case SettingsAction.SelectScheme when hit.StrVal is not null: _host.SelectSchemeFromSettings(hit.StrVal); break;
             case SettingsAction.ToggleShowHud: _host.ToggleShowHudFromSettings(); break;

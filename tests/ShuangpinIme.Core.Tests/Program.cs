@@ -7,6 +7,7 @@ using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Pinyin;
 using ShuangpinIme.Core.Schemes;
 using ShuangpinIme.Core.Updater;
+using ShuangpinIme.Core.Text;
 
 int passed = 0, failed = 0;
 
@@ -843,6 +844,106 @@ Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
     {
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
+}
+
+// The hardware emits Win+R, Alt-numpad codes (including zero-padded codes), then Enter.
+{
+    static LenovoWebKey Candidate()
+    {
+        var k = new LenovoWebKey();
+        k.Feed(91,true,0);
+        if (k.Feed('R',true,34) != LenovoWebKey.Action.MaskWin) throw new Exception("Missing Run prefix");
+        k.Feed('R',false,66);
+        k.Feed(91,false,106);
+        return k;
+    }
+    foreach (string url in new[] { "https://oneclick.lenovo.com.cn", "https://xbb.lenovo.com.cn/" })
+    {
+        var k = Candidate();
+        long t = 314;
+        bool eaten = true;
+        foreach (char ch in url)
+        {
+            eaten &= k.Feed(164,true,t) == LenovoWebKey.Action.Eat;
+            foreach (char d in ((int)ch).ToString(ch == '.' ? "D3" : "D"))
+            {
+                uint key = 96u + (uint)(d-'0');
+                eaten &= k.Feed(key,true,t+=6) == LenovoWebKey.Action.Eat;
+                eaten &= k.Feed(key,false,t+=6) == LenovoWebKey.Action.Eat;
+            }
+            eaten &= k.Feed(164,false,t+=8) == LenovoWebKey.Action.Eat;
+            t += 10;
+        }
+        Assert(eaten && k.Feed(13,true,t) == LenovoWebKey.Action.Complete &&
+            k.Feed(13,false,t+8) == LenovoWebKey.Action.Eat && !k.Pending && !k.NeedsRelease,
+            "联想网址键完整匹配且只触发一次 " + url);
+    }
+    var manual = Candidate();
+    Assert(manual.Timeout(480) == LenovoWebKey.Action.ReplayRun && manual.Timeout(520) == LenovoWebKey.Action.Pass,
+        "普通快速 Win+R 只回放一次");
+    var slow = new LenovoWebKey();
+    slow.Feed(91,true,0);
+    Assert(slow.Feed('R',true,110) == LenovoWebKey.Action.Pass, "普通慢速 Win+R 直接放行");
+    Assert(Candidate().Feed('A',true,180) == LenovoWebKey.Action.ReplayRun, "普通输入中止网址候选");
+    Assert(new LenovoWebKey().Feed('X',true,0) == LenovoWebKey.Action.Pass, "正常键入不触发网址宏");
+}
+
+foreach (var (raw,auto,expected) in new[]
+{
+    ("\u200e｡感觉这识别效果一般呀。", true, "感觉这识别效果一般呀"),
+    ("你好， ，好。", true, "你好，好。"),
+    ("你好。 ，第二句。", true, "你好。第二句。"),
+    ("。语音输入测试。", true, "语音输入测试"),
+    (" 。 音输入测试。", true, "音输入测试"),
+    ("。试失败。", true, "试失败"),
+    ("。。，！", true, ""),
+    ("……你好！！", true, "你好！"),
+    ("，。今天下雨了吗？", true, "今天下雨了吗？"),
+    ("“语音输入测试。”", true, "“语音输入测试。”"),
+    ("你好，，世界。。", true, "你好，世界。"),
+    ("今天下午三点我们一起去开会。", true, "今天下午三点我们一起去开会。"),
+    ("。今天，下午三点。", false, "今天下午三点"),
+    ("版本 3.14，开会 14:30。", false, "版本 3.14开会 14:30"),
+    ("。https://example.com/a?b=1。", false, "https://example.com/a?b=1"),
+    (".NET 10。", false, ".NET 10"),
+    ("-12.5%", true, "-12.5%")
+})
+{
+    var actual = DictationText.Format(raw,auto);
+    Assert(actual == expected,"听写标点处理 " + raw,actual);
+}
+Assert(DictationText.RecoverStart("。觉这识别效果一般呀。","感觉这识别效果一般呀") == "感觉这识别效果一般呀。", "复识保留一致的后文");
+Assert(DictationText.RecoverStart("。音输入测试。","语音输出测试。") == "音输入测试。", "复识后文不同不改写");
+Assert(DictationText.RecoverStart("。试失败。","。测试失败。") == "试失败。", "异常复识不补字");
+Assert(DictationText.CleanSegment("你好。") + DictationText.CleanSegment("。第二段") == "你好。第二段",
+    "分段开头不重复添加句号");
+
+// 18. [Gemini] 语音纠错/模糊替换词表测试
+{
+    var table = VoiceCorrectionTable.Parse("""
+        # 注释行应被忽略
+        // 双斜杠注释也忽略
+        小霜/小爽、小双儿=小双
+        小霜输入法 -> 小双输入法
+        gbt → GPT
+        ai=AI
+        微新|威信=微信
+        甲=乙
+        乙=丙
+        """);
+    Assert(table.EntryCount == 7 && table.RuleCount == 10, "解析多分隔符与多变体纠错词表",
+        $"entries={table.EntryCount}, rules={table.RuleCount}");
+    Assert(table.Apply("小霜输入法和小爽都很好用") == "小双输入法和小双都很好用",
+        "最长匹配优先且多错词映射生效");
+    Assert(table.Apply("问一下gbt和GBT关于ai和mail的问题") == "问一下GPT和GPT关于AI和mail的问题",
+        "英文规则忽略大小写且尊重词边界不误伤 mail");
+    Assert(table.Apply("甲和乙") == "乙和丙",
+        "单遍前向替换不产生链式级联替换");
+    Assert(DictationText.Format("。威信上问一下gbt。", true, table) == "微信上问一下GPT",
+        "DictationText.Format 集成纠错词表与短句去句号");
+    var roundTrip = VoiceCorrectionTable.Parse(VoiceCorrectionTable.Serialize(table.Entries));
+    Assert(roundTrip.EntryCount == table.EntryCount && roundTrip.RuleCount == table.RuleCount,
+        "纠错词表序列化与重读一致");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

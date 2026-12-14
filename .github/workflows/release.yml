@@ -53,8 +53,31 @@ jobs:
       - name: Run Core Unit Tests
         run: dotnet run --project tests/ShuangpinIme.Core.Tests/ShuangpinIme.Core.Tests.csproj
 
-      - name: Publish Windows Native AOT
-        run: dotnet publish src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj -c Release -r win-x64
+      - name: Publish Windows Native AOT & Voice Components
+        shell: pwsh
+        run: |
+          $pub = 'src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish'
+          dotnet publish src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj -c Release -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish src/ShuangpinIme.Voice/ShuangpinIme.Voice.csproj -c Release -r win-x64 --self-contained true -o "$pub/voice"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish src/ShuangpinIme.PhoneMic/ShuangpinIme.PhoneMic.csproj -c Release -r win-x64 --self-contained true -o "$pub/phone-mic"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download SenseVoice Offline ASR Model
+        shell: pwsh
+        run: |
+          $modelDir = 'src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/voice/model'
+          New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'sense-voice-int8.tar.bz2'
+          curl.exe -fsSL -L -o $archive 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2'
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to download SenseVoice model archive.' }
+          $extract = Join-Path $env:RUNNER_TEMP 'sense-voice-extract'
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          tar.exe -xjf $archive -C $extract
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract SenseVoice model archive.' }
+          $srcDir = Join-Path $extract 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17'
+          Copy-Item -LiteralPath (Join-Path $srcDir 'model.int8.onnx'), (Join-Path $srcDir 'tokens.txt') -Destination $modelDir -Force
 
       - name: Build Inno Setup Installer
         shell: pwsh
@@ -97,13 +120,67 @@ jobs:
             size = $installer.Length
           } | ConvertTo-Json | Set-Content -LiteralPath 'installer/output/update.json' -Encoding utf8
 
-      - name: Create GitHub Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v3.0.5
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: windows-release
+          path: |
             installer/output/XiaoShuangImePLUS_Setup_${{ steps.version.outputs.version }}.exe
             src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe
             installer/output/update.json
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+  build-android-phonemic:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Android PhoneMic APK
+        working-directory: platforms/android-phone-mic
+        run: |
+          gradle assembleDebug --no-daemon
+          VERSION=$(grep -oP "versionName\s+'\K[^']+" app/build.gradle)
+          cp app/build/outputs/apk/debug/app-debug.apk "XiaoShuang-PhoneMic-${VERSION}.apk"
+
+      - name: Upload Android PhoneMic APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-phonemic-apk
+          path: platforms/android-phone-mic/XiaoShuang-PhoneMic-*.apk
+
+  publish-release:
+    needs: [build-windows, build-android-phonemic]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3.0.5
+        with:
+          files: |
+            release-assets/XiaoShuangImePLUS_Setup_${{ needs.build-windows.outputs.version }}.exe
+            release-assets/XiaoShuangIme.exe
+            release-assets/update.json
+            release-assets/XiaoShuang-PhoneMic-*.apk
           fail_on_unmatched_files: true
           generate_release_notes: true

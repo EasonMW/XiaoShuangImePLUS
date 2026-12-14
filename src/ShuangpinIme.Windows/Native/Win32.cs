@@ -824,6 +824,215 @@ internal static unsafe partial class Win32
     public static bool IsKeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
     public static bool IsCapsLockOn() => (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 
+    public const uint CF_TEXT = 1;
+    public const uint CF_DIB = 8;
+    public const uint CF_UNICODETEXT = 13;
+    public const uint CF_HDROP = 15;
+    public const uint CF_DIBV5 = 17;
+    public const uint GMEM_MOVEABLE = 0x0002;
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool OpenClipboard(nint hWndNewOwner);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseClipboard();
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool EmptyClipboard();
+
+    [LibraryImport("user32.dll")]
+    public static partial nint GetClipboardData(uint uFormat);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint SetClipboardData(uint uFormat, nint hMem);
+
+    [LibraryImport("user32.dll")]
+    public static partial uint EnumClipboardFormats(uint format);
+
+    [LibraryImport("user32.dll")]
+    public static partial uint GetClipboardSequenceNumber();
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint RegisterClipboardFormatW(string lpszFormat);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial nint GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial nint GlobalLock(nint hMem);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GlobalUnlock(nint hMem);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial nuint GlobalSize(nint hMem);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial nint GlobalFree(nint hMem);
+
+    public sealed record ClipboardBackup(List<(uint Format, byte[] Data)> Items, uint SequenceAfterWrite);
+
+    private static bool TryOpenClipboardWithRetry(nint owner)
+    {
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (OpenClipboard(owner)) return true;
+            Thread.Sleep(8);
+        }
+        return false;
+    }
+
+    private static bool IsSafeMemoryClipboardFormat(uint format) =>
+        format is CF_TEXT or CF_UNICODETEXT or CF_DIB or CF_DIBV5 or CF_HDROP or >= 0xC000;
+
+    private static bool SetGlobalBytes(uint format, ReadOnlySpan<byte> bytes)
+    {
+        nint hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)bytes.Length);
+        if (hMem == 0) return false;
+        nint ptr = GlobalLock(hMem);
+        if (ptr == 0) { GlobalFree(hMem); return false; }
+        try
+        {
+            bytes.CopyTo(new Span<byte>((void*)ptr, bytes.Length));
+        }
+        finally
+        {
+            GlobalUnlock(hMem);
+        }
+        if (SetClipboardData(format, hMem) == 0)
+        {
+            GlobalFree(hMem);
+            return false;
+        }
+        return true;
+    }
+
+    public static string? TryReadClipboardText(nint owner)
+    {
+        if (!TryOpenClipboardWithRetry(owner)) return null;
+        try
+        {
+            nint hMem = GetClipboardData(CF_UNICODETEXT);
+            if (hMem == 0) return null;
+            nuint size = GlobalSize(hMem);
+            if (size < 2 || size > 1024 * 1024) return null;
+            nint ptr = GlobalLock(hMem);
+            if (ptr == 0) return null;
+            try
+            {
+                return Marshal.PtrToStringUni(ptr);
+            }
+            finally
+            {
+                GlobalUnlock(hMem);
+            }
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    public static bool TryWriteTransientClipboardText(nint owner, string text, out ClipboardBackup? backup)
+    {
+        backup = null;
+        if (!TryOpenClipboardWithRetry(owner)) return false;
+
+        var saved = new List<(uint Format, byte[] Data)>();
+        uint excludeFmt = RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing");
+        uint historyFmt = RegisterClipboardFormatW("CanIncludeInClipboardHistory");
+        uint cloudFmt = RegisterClipboardFormatW("CanUploadToCloudClipboard");
+        try
+        {
+            // Snapshot existing memory-backed clipboard formats (skip GDI handles / delayed render / huge payloads).
+            const nuint maxBackupBytes = 8 * 1024 * 1024;
+            nuint totalBytes = 0;
+            uint fmt = 0;
+            while ((fmt = EnumClipboardFormats(fmt)) != 0)
+            {
+                if (!IsSafeMemoryClipboardFormat(fmt) || fmt == excludeFmt || fmt == historyFmt || fmt == cloudFmt)
+                    continue;
+                nint hExisting = GetClipboardData(fmt);
+                if (hExisting == 0) continue;
+                nuint sz = GlobalSize(hExisting);
+                if (sz == 0 || sz > maxBackupBytes || totalBytes + sz > maxBackupBytes) continue;
+                nint ptr = GlobalLock(hExisting);
+                if (ptr == 0) continue;
+                try
+                {
+                    var copy = new byte[(int)sz];
+                    new ReadOnlySpan<byte>((void*)ptr, (int)sz).CopyTo(copy);
+                    saved.Add((fmt, copy));
+                    totalBytes += sz;
+                }
+                finally
+                {
+                    GlobalUnlock(hExisting);
+                }
+            }
+
+            if (!EmptyClipboard()) return false;
+
+            byte[] utf16 = System.Text.Encoding.Unicode.GetBytes(text + "\0");
+            if (!SetGlobalBytes(CF_UNICODETEXT, utf16)) return false;
+
+            // Keep transient voice text out of Windows Clipboard History (Win+V) and cloud sync.
+            Span<byte> zero = stackalloc byte[4];
+            Span<byte> one = [1, 0, 0, 0];
+            if (excludeFmt != 0) SetGlobalBytes(excludeFmt, one);
+            if (historyFmt != 0) SetGlobalBytes(historyFmt, zero);
+            if (cloudFmt != 0) SetGlobalBytes(cloudFmt, zero);
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+
+        backup = new ClipboardBackup(saved, GetClipboardSequenceNumber());
+        return true;
+    }
+
+    public static void RestoreClipboardBackup(nint owner, ClipboardBackup? backup)
+    {
+        if (backup == null) return;
+        // Never overwrite if the user copied something new in the meantime.
+        if (GetClipboardSequenceNumber() != backup.SequenceAfterWrite) return;
+        if (!TryOpenClipboardWithRetry(owner)) return;
+        try
+        {
+            if (GetClipboardSequenceNumber() != backup.SequenceAfterWrite) return;
+            if (!EmptyClipboard()) return;
+            foreach (var (fmt, data) in backup.Items)
+                SetGlobalBytes(fmt, data);
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    public static bool SendPasteChord()
+    {
+        var inputs = stackalloc INPUT[4];
+        inputs[0] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = (ushort)VK_CONTROL, dwFlags = 0 } } };
+        inputs[1] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 'V', dwFlags = 0 } } };
+        inputs[2] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 'V', dwFlags = KEYEVENTF_KEYUP } } };
+        inputs[3] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = (ushort)VK_CONTROL, dwFlags = KEYEVENTF_KEYUP } } };
+        return SendInput(4, inputs, sizeof(INPUT)) == 4;
+    }
+
+    public static void SendMaskKey()
+    {
+        var inputs = stackalloc INPUT[2];
+        inputs[0] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 0xE8, dwFlags = 0 } } };
+        inputs[1] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 0xE8, dwFlags = KEYEVENTF_KEYUP } } };
+        SendInput(2, inputs, sizeof(INPUT));
+    }
+
     public static bool SendUnicodeText(string text)
     {
         if (string.IsNullOrEmpty(text)) return false;
@@ -850,5 +1059,34 @@ internal static unsafe partial class Win32
             };
         }
         return SendInput((uint)count, inputs, sizeof(INPUT)) == (uint)count;
+    }
+
+    /// <summary>
+    /// Safe fallback when clipboard paste is unavailable: splits at punctuation and yields briefly
+    /// so Qt/Electron message queues do not mis-pair WM_CHAR after fullwidth punctuation.
+    /// </summary>
+    public static bool SendUnicodeTextSafe(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        int start = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            bool isPunct = c is '，' or '。' or '？' or '！' or '；' or '：' or '、' or ',' or '.' or '?' or '!' or ';' or ':';
+            if (isPunct || i - start >= 8)
+            {
+                if (i > start)
+                {
+                    if (!SendUnicodeText(text.Substring(start, i - start))) return false;
+                    Thread.Sleep(6);
+                }
+                if (!SendUnicodeText(text.Substring(i, 1))) return false;
+                Thread.Sleep(isPunct ? 12 : 6);
+                start = i + 1;
+            }
+        }
+        if (start < text.Length)
+            return SendUnicodeText(text.Substring(start));
+        return true;
     }
 }

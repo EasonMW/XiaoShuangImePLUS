@@ -11,6 +11,7 @@ publish/
 config.json
 user_dict.json
 typing_stats.json
+voice_corrections.txt
 dicts/*.yaml
 dicts/*.scel
 dicts/lexicon.bin
@@ -19,6 +20,7 @@ dicts/wanxiang-lts-zh-hans.gram
 
 # Installer binaries & local AI models/runtimes
 installer/output/
+/artifacts/
 /ai/
 *.gguf
 /.agent-sync/
