@@ -543,14 +543,14 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         _lastWasComposing = isComposingNow;
 
         // Re-anchor on first show, new word after association, or after commit; keep locked while paging ◀/▶.
-        if (!_candVisible)
+        bool wasVisible = _candVisible;
+        if (!wasVisible)
         {
             if (!_useTsf)
             {
                 (_candX, _candY) = GetCandidateAnchorPosition(w, h);
                 _candAnchorDirty = false;
             }
-            ShowWindow(_candHwnd, SW_SHOWNOACTIVATE);
             _candVisible = true;
         }
         else if (!_useTsf)
@@ -576,6 +576,10 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
         byte candAlpha = Math.Clamp(_config.CandidateOpacity, (byte)120, (byte)255);
         _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, candAlpha, state, showShape, candTheme);
+        // Always promote the candidate window to the very top of the topmost Z-order band
+        // so pinned chats (e.g. WeChat always-on-top), taskbar, or HUD overlays never cover it.
+        SetWindowPos(_candHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? 0u : SWP_SHOWWINDOW));
     }
 
     private void OnAsyncCaretResolved(CaretAnchor anchor)
@@ -601,6 +605,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
         byte candAlpha = Math.Clamp(_config.CandidateOpacity, (byte)120, (byte)255);
         _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, candAlpha, state, showShape, candTheme);
+        SetWindowPos(_candHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
@@ -1814,8 +1819,14 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         return windowClass is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "NotifyIconOverflowWindow" ? 0 : window;
     }
 
-    private bool SendTextToInputTarget(string text) =>
-        !RefreshInputTarget() && _inputTarget.Foreground != 0 && SendUnicodeText(text);
+    private bool SendTextToInputTarget(string text)
+    {
+        if (RefreshInputTarget() || _inputTarget.Foreground == 0) return false;
+        nint targetHwnd = _inputTarget.Focus != 0 ? _inputTarget.Focus : _inputTarget.Foreground;
+        if (IsQtWindow(targetHwnd) && SendWmCharText(targetHwnd, text))
+            return true;
+        return SendUnicodeText(text);
+    }
 
     private bool CommitCandidate(int index, int pageIndex)
     {

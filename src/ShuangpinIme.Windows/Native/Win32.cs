@@ -51,6 +51,8 @@ internal static unsafe partial class Win32
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+    public const uint WM_CHAR = 0x0102;
 
     public const int SM_CXSCREEN = 0;
     public const int SM_CYSCREEN = 1;
@@ -1031,6 +1033,33 @@ internal static unsafe partial class Win32
         inputs[0] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 0xE8, dwFlags = 0 } } };
         inputs[1] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = 0xE8, dwFlags = KEYEVENTF_KEYUP } } };
         SendInput(2, inputs, sizeof(INPUT));
+    }
+
+    public static bool IsQtWindow(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        char* buf = stackalloc char[64];
+        int len = GetClassNameW(hwnd, buf, 64);
+        return len >= 2 && buf[0] == 'Q' && buf[1] == 't';
+    }
+
+    /// <summary>
+    /// Deliver BMP characters via WM_CHAR directly to Qt5/Qt6 windows (e.g. WeChat 4.0).
+    /// Qt's QWindowsKeyMapper handles WM_CHAR directly without touching key_recorder[VK_PACKET],
+    /// avoiding the bug where fullwidth punctuation (， / ？) replaces the next typed character.
+    /// </summary>
+    public static bool SendWmCharText(nint hwnd, string text)
+    {
+        if (hwnd == 0 || string.IsNullOrEmpty(text)) return false;
+        for (int i = 0; i < text.Length; i++)
+            if (char.IsSurrogate(text[i])) return false;
+
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (!PostMessageW(hwnd, WM_CHAR, text[i], 1))
+                return false;
+        }
+        return true;
     }
 
     public static bool SendUnicodeText(string text)

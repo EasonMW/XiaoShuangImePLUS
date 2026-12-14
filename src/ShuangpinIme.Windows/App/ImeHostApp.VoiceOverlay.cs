@@ -49,7 +49,7 @@ internal sealed partial class ImeHostApp
         if (_voiceWindow == 0) return;
         SetTimer(_hudHwnd, 107, 60, 0);
         TickVoiceOverlay();
-        ShowWindow(_voiceWindow, SW_SHOWNOACTIVATE);
+        SetWindowPos(_voiceWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     private void TickVoiceOverlay()
