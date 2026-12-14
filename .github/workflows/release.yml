@@ -102,7 +102,7 @@ jobs:
           & $iscc installer/XiaoShuangIme.iss
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 
-      - name: Generate update manifest
+      - name: Generate update manifest and stage release assets
         shell: pwsh
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
@@ -119,15 +119,14 @@ jobs:
             sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             size = $installer.Length
           } | ConvertTo-Json | Set-Content -LiteralPath 'installer/output/update.json' -Encoding utf8
+          New-Item -ItemType Directory -Force -Path 'dist-release' | Out-Null
+          Copy-Item -LiteralPath $installer.FullName, $app.FullName, 'installer/output/update.json' -Destination 'dist-release' -Force
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: |
-            installer/output/XiaoShuangImePLUS_Setup_${{ steps.version.outputs.version }}.exe
-            src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe
-            installer/output/update.json
+          path: dist-release/
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -140,7 +139,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -155,13 +154,14 @@ jobs:
         run: |
           gradle assembleDebug --no-daemon
           VERSION=$(grep -oP "versionName\s+'\K[^']+" app/build.gradle)
-          cp app/build/outputs/apk/debug/app-debug.apk "XiaoShuang-PhoneMic-${VERSION}.apk"
+          mkdir -p dist-apk
+          cp app/build/outputs/apk/debug/app-debug.apk "dist-apk/XiaoShuang-PhoneMic-${VERSION}.apk"
 
       - name: Upload Android PhoneMic APK
         uses: actions/upload-artifact@v4
         with:
           name: android-phonemic-apk
-          path: platforms/android-phone-mic/XiaoShuang-PhoneMic-*.apk
+          path: platforms/android-phone-mic/dist-apk/
 
   publish-release:
     needs: [build-windows, build-android-phonemic]
@@ -173,6 +173,9 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Verify staged release assets
+        run: ls -lh release-assets
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3.0.5
