@@ -152,7 +152,14 @@ jobs:
       - name: Build Android PhoneMic APK
         working-directory: platforms/android-phone-mic
         run: |
-          gradle assembleDebug --no-daemon
+          for attempt in 1 2 3; do
+            if gradle assembleDebug --no-daemon --max-workers=2; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            echo "Gradle build attempt $attempt failed, retrying in 15s..."
+            sleep 15
+          done
           VERSION=$(grep -oP "versionName\s+'\K[^']+" app/build.gradle)
           mkdir -p dist-apk
           cp app/build/outputs/apk/debug/app-debug.apk "dist-apk/XiaoShuang-PhoneMic-${VERSION}.apk"
