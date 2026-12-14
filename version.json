@@ -1,5 +1,5 @@
 {
-  "version": "3.2.3",
-  "releaseDate": "2026-12-11",
-  "notes": "彻底修复经典记事本、桌面重命名、微信/企业微信（Win32 Edit / Qt6 / CUAS）在 TSF 模式下打一个字母后卡住的问题：阻断 Edit::Pulse 写锁触发 OnLayoutChange 的死循环、移除 WritePreedit 多余 SetSelection、补齐 TF_E_SYNCHRONOUS 异步降级；安装包新增 TSF DLL 改名旁路替换（无需重启即可立即生效），托盘待机提示优化为「待机中·Win+Space切换」。"
+  "version": "3.3.0",
+  "releaseDate": "2026-12-14",
+  "notes": "回归稳定的免提权运行模式（不再默认注册或启用系统级 TSF 输入法），安装与启动不再需要管理员权限，完整保留智能习惯引擎、万象离线语法、雾凇大词库与拼音特殊符号输入功能。"
 }
