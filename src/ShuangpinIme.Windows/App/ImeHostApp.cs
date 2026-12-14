@@ -153,6 +153,9 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
     // Track solo Left-Shift tap for CN/EN switching
     private bool _lShiftDownAlone;
     private SystemImeMode? _systemImeMode;
+    private readonly CaretLocator _caretLocator;
+    private bool _candAnchorDirty = true;
+    private bool _lastWasComposing;
     private bool _isSwitchingSystemIme;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
@@ -202,6 +205,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         _hudRenderer = new KeyboardRenderer();
         _candRenderer = new CandidateRenderer();
         _settingsWindow = new SettingsWindow(this, _hInstance);
+        _caretLocator = new CaretLocator(anchor => PostToUi(() => OnAsyncCaretResolved(anchor)));
         _hudVisible = !_useTsf && _config.ShowHud && !_config.AutoHideHudWhenIdle;
 
         // Default auto-start ON on first launch
@@ -528,26 +532,45 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
                 ShowWindow(_candHwnd, SW_HIDE);
                 _candVisible = false;
             }
+            _candAnchorDirty = true;
+            _lastWasComposing = false;
             return;
         }
 
-        // Lock anchor position while candidate window stays open so clicking ◀/▶ never jumps/chases the mouse!
+        bool isComposingNow = state.RawInput.Length > 0;
+        if (!_useTsf && isComposingNow && !_lastWasComposing)
+            _candAnchorDirty = true;
+        _lastWasComposing = isComposingNow;
+
+        // Re-anchor on first show, new word after association, or after commit; keep locked while paging ◀/▶.
         if (!_candVisible)
         {
-            if (!_useTsf) (_candX, _candY) = GetCandidateAnchorPosition(w, h);
+            if (!_useTsf)
+            {
+                (_candX, _candY) = GetCandidateAnchorPosition(w, h);
+                _candAnchorDirty = false;
+            }
             ShowWindow(_candHwnd, SW_SHOWNOACTIVATE);
             _candVisible = true;
         }
         else if (!_useTsf)
         {
-            var work = GetWorkAreaForPoint(_candX, _candY);
-            const int margin = 8;
-            int minX = work.Left + margin;
-            int maxX = Math.Max(minX, work.Right - w - margin);
-            int minY = work.Top + margin;
-            int maxY = Math.Max(minY, work.Bottom - h - margin);
-            _candX = Math.Clamp(_candX, minX, maxX);
-            _candY = Math.Clamp(_candY, minY, maxY);
+            if (_candAnchorDirty)
+            {
+                (_candX, _candY) = GetCandidateAnchorPosition(w, h);
+                _candAnchorDirty = false;
+            }
+            else
+            {
+                var work = GetWorkAreaForPoint(_candX, _candY);
+                const int margin = 8;
+                int minX = work.Left + margin;
+                int maxX = Math.Max(minX, work.Right - w - margin);
+                int minY = work.Top + margin;
+                int maxY = Math.Max(minY, work.Bottom - h - margin);
+                _candX = Math.Clamp(_candX, minX, maxX);
+                _candY = Math.Clamp(_candY, minY, maxY);
+            }
         }
 
         var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
@@ -555,62 +578,84 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, candAlpha, state, showShape, candTheme);
     }
 
+    private void OnAsyncCaretResolved(CaretAnchor anchor)
+    {
+        if (_useTsf || !_candVisible || _candHwnd == 0) return;
+        if (anchor.ForegroundWindow != _inputTarget.Foreground && anchor.ForegroundWindow != GetForegroundWindow())
+            return;
+
+        var state = _engine.GetViewState();
+        bool shouldShow = _config.ImeEnabled && _engine.IsChineseMode &&
+                          (state.RawInput.Length > 0 ||
+                           (state.IsAssociationMode && state.Candidates.Count > 0));
+        if (!shouldShow) return;
+
+        float scale = GetCandidateEffectiveScale();
+        bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
+        var (w, h) = _candRenderer.Measure(state, scale, showShape);
+        var (nx, ny) = AnchorCandidateToRect(anchor.Rect, anchor.IsExactCaret, w, h);
+        if (nx == _candX && ny == _candY) return;
+
+        _candX = nx;
+        _candY = ny;
+        var candTheme = ThemeEngine.ResolveCandidateTheme(_config);
+        byte candAlpha = Math.Clamp(_config.CandidateOpacity, (byte)120, (byte)255);
+        _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, candAlpha, state, showShape, candTheme);
+    }
+
     private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
     {
-        int x = int.MinValue, y = int.MinValue;
-        int caretTopY = int.MinValue;
-        bool hasCaret = false;
-
-        // Try Win32 caret position from foreground GUI thread
         nint fg = GetForegroundWindow();
+
+        // Tier 1: Synchronous Win32 caret (<0.1ms: Classic Notepad, Explorer rename, legacy Win32)
+        if (CaretLocator.TryGetWin32Caret(fg, out RECT win32Caret))
+            return AnchorCandidateToRect(win32Caret, isExactCaret: true, candW, candH);
+
+        // Tier 2/3/4: Request async MSAA (OBJID_CARET) + UI Automation (TextPattern2 / TextPattern / control box)
         if (fg != 0)
+            _caretLocator.RequestAsync(fg, FocusedInputWindow);
+
+        if (_caretLocator.TryGetCachedCaret(fg, maxAgeMs: 1500, out CaretAnchor cached))
+            return AnchorCandidateToRect(cached.Rect, cached.IsExactCaret, candW, candH);
+
+        // Immediate fallback while first async probe is in flight: above HUD or near cursor
+        int x, y;
+        int caretTopY = int.MinValue;
+        if (_hudVisible)
         {
-            uint tid = GetWindowThreadProcessId(fg, out _);
-            var gti = new GUITHREADINFO { cbSize = (uint)sizeof(GUITHREADINFO) };
-            if (GetGUIThreadInfo(tid, ref gti) && gti.hwndCaret != 0)
-            {
-                var ptBottom = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Bottom + 6 };
-                var ptTop = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Top };
-                if (ClientToScreen(gti.hwndCaret, ref ptBottom) && ClientToScreen(gti.hwndCaret, ref ptTop) &&
-                    (ptBottom.X != 0 || ptBottom.Y != 0))
-                {
-                    x = ptBottom.X;
-                    y = ptBottom.Y;
-                    caretTopY = ptTop.Y;
-                    hasCaret = true;
-                }
-            }
+            x = _hudX + 16;
+            y = _hudY - candH - 10;
+        }
+        else if (GetCursorPos(out var cur))
+        {
+            x = cur.X + 14;
+            y = cur.Y + 22;
+            caretTopY = cur.Y;
+        }
+        else
+        {
+            var defWork = GetWorkAreaForWindow(fg);
+            x = defWork.Left + (defWork.Right - defWork.Left - candW) / 2;
+            y = defWork.Bottom - candH - 24;
         }
 
-        // Fallback: above Keyboard HUD if visible, otherwise near cursor
-        if (!hasCaret)
-        {
-            if (_hudVisible)
-            {
-                x = _hudX + 16;
-                y = _hudY - candH - 10;
-            }
-            else if (GetCursorPos(out var cur))
-            {
-                x = cur.X + 14;
-                y = cur.Y + 22;
-                caretTopY = cur.Y;
-            }
-            else
-            {
-                var defWork = GetWorkAreaForWindow(fg);
-                x = defWork.Left + (defWork.Right - defWork.Left - candW) / 2;
-                y = defWork.Bottom - candH - 24;
-            }
-        }
+        return ClampCandidateToWorkArea(x, y, caretTopY, candW, candH);
+    }
 
-        // Resolve the monitor work area (automatically excludes taskbar at any edge/DPI & supports multi-monitor!)
+    private static (int x, int y) AnchorCandidateToRect(RECT anchor, bool isExactCaret, int candW, int candH)
+    {
+        int x = isExactCaret ? anchor.Left : anchor.Left + 8;
+        int y = anchor.Bottom + 6;
+        return ClampCandidateToWorkArea(x, y, anchor.Top, candW, candH);
+    }
+
+    private static (int x, int y) ClampCandidateToWorkArea(int x, int y, int caretTopY, int candW, int candH)
+    {
         var work = GetWorkAreaForPoint(x, y);
         const int margin = 8;
 
         if (y + candH > work.Bottom - margin)
         {
-            // Flip cleanly above the caret/cursor instead of overlapping the taskbar
             y = caretTopY != int.MinValue
                 ? caretTopY - candH - 8
                 : work.Bottom - candH - margin;
@@ -1717,6 +1762,8 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         if (target == _inputTarget) return false;
 
         _inputTarget = target;
+        _candAnchorDirty = true;
+        _caretLocator.ClearCache();
         if (_useTsf) ResetTsfSession();
         _lShiftDownAlone = false;
         _engine.ResetInputContext();
@@ -1752,6 +1799,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         if (_engine.SelectCandidate(index, SendTextToInputTarget) is not { Length: > 0 } text) return false;
         _stats.RecordCommit(text.Length, isFirstChoice: pageIndex == 0 && index == 0);
         _stats.SaveIfDirty(_statsPath);
+        _candAnchorDirty = true;
         return true;
     }
 
@@ -2203,6 +2251,7 @@ internal sealed unsafe partial class ImeHostApp : IDisposable
         if (_hTrayIconCnYx != 0) DestroyIcon(_hTrayIconCnYx);
         if (_hTrayIconEn != 0) DestroyIcon(_hTrayIconEn);
         if (_hTrayIconOff != 0) DestroyIcon(_hTrayIconOff);
+        _caretLocator.Dispose();
         _settingsWindow.Dispose();
         _hudRenderer.Dispose();
         _candRenderer.Dispose();

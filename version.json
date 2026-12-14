@@ -1,5 +1,5 @@
 {
-  "version": "3.3.0",
+  "version": "3.3.1",
   "releaseDate": "2026-12-14",
-  "notes": "回归稳定的免提权运行模式（不再默认注册或启用系统级 TSF 输入法），安装与启动不再需要管理员权限，完整保留智能习惯引擎、万象离线语法、雾凇大词库与拼音特殊符号输入功能。"
+  "notes": "免提权模式全面升级四级无注入光标跟随（Win32 + MSAA OBJID_CARET + UI Automation TextPattern2/TextPattern + 输入框外沿兜底），覆盖记事本、Chrome、VS Code、微信/企业微信等现代应用；修复连续打字与联想态时候选窗位置锁定不随光标移动的问题。"
 }
