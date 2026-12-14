@@ -38,7 +38,9 @@ try
     config.FeatConfig.FeatureDim = 80;
     config.ModelConfig.Tokens = "tokens.txt";
     config.ModelConfig.SenseVoice.Model = "model.int8.onnx";
-    config.ModelConfig.SenseVoice.Language = "auto";
+    // Prefer Chinese-primary decoding (still supports Chinese+English code-switching)
+    // to eliminate SenseVoice "auto" language hallucinations like trailing "Yeah." / "Okay." on breath/click noise.
+    config.ModelConfig.SenseVoice.Language = "zh";
     config.ModelConfig.SenseVoice.UseInverseTextNormalization = 1;
     config.ModelConfig.NumThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
     config.ModelConfig.Provider = "cpu";
@@ -140,22 +142,48 @@ static float[] ToSamples(ReadOnlySpan<byte> pcm)
     }
     float dc = (float)(sum / count);
 
-    // 2. Remove DC offset and measure peak / RMS energy to reject pure background hum.
+    // 2. Remove DC offset and measure peak, RMS, and sustained active speech frames (20ms/frame).
+    // Rejects short keyboard clicks, gentle exhalations, and background hum that trigger ASR hallucinations.
     float peak = 0;
     double sqSum = 0;
-    for (int i = 0; i < count; i++)
+    const int frameLen = sampleRate / 50; // 320 samples = 20ms
+    int activeFrames = 0;
+    int maxConsecutiveActive = 0;
+    int currentRun = 0;
+    for (int i = 0; i < count; i += frameLen)
     {
-        float v = raw[i] - dc;
-        raw[i] = v;
-        float a = Math.Abs(v);
-        if (a > peak) peak = a;
-        sqSum += v * v;
+        int end = Math.Min(count, i + frameLen);
+        double frameSq = 0;
+        for (int j = i; j < end; j++)
+        {
+            float v = raw[j] - dc;
+            raw[j] = v;
+            float a = Math.Abs(v);
+            if (a > peak) peak = a;
+            frameSq += v * v;
+        }
+        sqSum += frameSq;
+        double frameRms = Math.Sqrt(frameSq / (end - i));
+        if (frameRms >= 0.011)
+        {
+            activeFrames++;
+            currentRun++;
+            if (currentRun > maxConsecutiveActive) maxConsecutiveActive = currentRun;
+        }
+        else
+        {
+            currentRun = 0;
+        }
     }
     double rms = Math.Sqrt(sqSum / count);
-    if (peak < 0.004f || rms < 0.0007f) return [];
+    if (peak < 0.016f || rms < 0.0032 || activeFrames < 4 || maxConsecutiveActive < 3)
+    {
+        Array.Clear(raw);
+        return [];
+    }
 
-    // 3. Soft AGC for quiet / distant microphones without amplifying pure noise into clipping.
-    float gain = peak < 0.35f ? Math.Min(6.0f, 0.65f / peak) : 1.0f;
+    // 3. Conservative Soft AGC for genuinely quiet speech without amplifying trailing noise/clicks.
+    float gain = (rms >= 0.0055 && peak < 0.28f) ? Math.Min(3.0f, 0.55f / peak) : 1.0f;
 
     // 4. Pad 200ms silence on both ends so SenseVoice LFR framing never truncates the first or last syllable.
     const int pad = sampleRate / 5;

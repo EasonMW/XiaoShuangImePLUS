@@ -10,7 +10,16 @@ internal sealed partial class ImeHostApp
     private string _flashText = "";
 
     private string _sentPreview = "";
-    private void FlashVoice(string title, int duration = 2600, string preview = "")
+    private void HideVoiceOverlay()
+    {
+        _flashUntil = 0;
+        _flashText = "";
+        _sentPreview = "";
+        KillTimer(_hudHwnd, 107);
+        if (_voiceWindow != 0) ShowWindow(_voiceWindow, SW_HIDE);
+    }
+
+    private void FlashVoice(string title, int duration = 1500, string preview = "")
     {
         if (!_config.VoiceOverlay)
         {
@@ -38,24 +47,21 @@ internal sealed partial class ImeHostApp
             _voiceWindow = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
                 WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, "STATIC", "", WS_POPUP, 0,0,1,1,0,0,_hInstance,0);
         if (_voiceWindow == 0) return;
-        SetTimer(_hudHwnd,107,80,0);
+        SetTimer(_hudHwnd, 107, 60, 0);
         TickVoiceOverlay();
-        ShowWindow(_voiceWindow,SW_SHOWNOACTIVATE);
+        ShowWindow(_voiceWindow, SW_SHOWNOACTIVATE);
     }
 
     private void TickVoiceOverlay()
     {
         long now = Environment.TickCount64;
         bool waiting = _pendingText != null;
-        bool finish = _voiceFinishing && now - _finishingSince < 350 && _flashText == "已上屏";
-        if (_voiceWindow == 0 || !waiting && (!_config.VoiceOverlay || !Dictating && !finish && now >= _flashUntil))
+        if (_voiceWindow == 0 || !waiting && (!_config.VoiceOverlay || !Dictating && now >= _flashUntil))
         {
-            _sentPreview = "";
-            KillTimer(_hudHwnd,107);
-            if (_voiceWindow != 0) ShowWindow(_voiceWindow,SW_HIDE);
+            HideVoiceOverlay();
             return;
         }
-        int phase = waiting ? 2 : (Dictating || finish) ? (_voiceFinishing ? 1 : 0) : 3;
+        int phase = waiting ? 2 : Dictating ? (_voiceFinishing ? 1 : 0) : 3;
         string title = phase switch
         {
             0 => _voiceSourceLabel == "正在连接" ? "麦克风准备中" : "正在录音",

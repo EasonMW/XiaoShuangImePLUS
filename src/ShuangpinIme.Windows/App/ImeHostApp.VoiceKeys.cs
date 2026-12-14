@@ -139,7 +139,7 @@ internal sealed partial class ImeHostApp
             var text = _pendingText;
             _pendingText = null;
             if (action == 3 && text != null) InsertDictation(text);
-            else FlashVoice("已取消",900);
+            else HideVoiceOverlay();
         }
         else if (action == 2 || _voiceStop != null) StopVoice();
         else StartVoice();

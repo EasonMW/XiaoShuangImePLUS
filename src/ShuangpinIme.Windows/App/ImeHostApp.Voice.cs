@@ -11,6 +11,9 @@ internal sealed partial class ImeHostApp
     private int _voiceGeneration;
     private VoiceCorrectionTable _voiceCorrections = VoiceCorrectionTable.Empty;
     private DateTime _voiceCorrectionsStamp = DateTime.MinValue;
+    private VoicePhraseCorrector? _voicePhraseCorrector;
+
+    internal VoicePhraseCorrector VoicePhrases => _voicePhraseCorrector ??= new VoicePhraseCorrector(_lexicon);
 
     internal string VoiceCorrectionsPath => Path.Combine(_baseDir, "voice_corrections.txt");
     internal VoiceCorrectionTable VoiceCorrections => GetVoiceCorrections();

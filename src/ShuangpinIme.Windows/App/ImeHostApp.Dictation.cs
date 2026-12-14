@@ -255,6 +255,9 @@ internal sealed partial class ImeHostApp
 
     private void CompleteDictation(string text)
     {
+        text = DictationText.CleanSegment(text);
+        if (text.Length > 0)
+            text = VoicePhrases.Correct(text);
         var corrections = _config.VoiceCorrection ? GetVoiceCorrections() : null;
         text = DictationText.Format(text, _config.VoicePunctuation, corrections);
         if (string.IsNullOrWhiteSpace(text)) { VoiceNotice("没有识别到语音"); return; }
@@ -320,7 +323,7 @@ internal sealed partial class ImeHostApp
             }
             if (pasted)
             {
-                FlashVoice("已上屏", 2100, text);
+                HideVoiceOverlay();
                 return;
             }
         }
@@ -334,7 +337,7 @@ internal sealed partial class ImeHostApp
             { VoiceNotice("输入目标改变或不接受输入"); return; }
             i += count;
         }
-        FlashVoice("已上屏", 2100, text);
+        HideVoiceOverlay();
     }
 
     private sealed class VoiceError(string message) : Exception(message);
@@ -342,6 +345,9 @@ internal sealed partial class ImeHostApp
     {
         private readonly MemoryStream audio = new();
         private int quiet;
+        private int speechRun;
+        private bool hasSpeech;
+
         internal void Add(ReadOnlySpan<byte> data)
         {
             while (!data.IsEmpty)
@@ -353,14 +359,26 @@ internal sealed partial class ImeHostApp
                 var frame = MemoryMarshal.Cast<byte, short>(audio.GetBuffer().AsSpan((int)audio.Length - 640, 640));
                 long energy = 0;
                 foreach (var sample in frame) energy += (long)sample * sample;
-                bool silent = energy < 260L * 260L * frame.Length;
+                bool silent = energy < 280L * 280L * frame.Length;
+                bool voiced = energy >= 400L * 400L * frame.Length;
                 quiet = silent ? quiet + 1 : 0;
-                if (audio.Length >= 22 * 32000 || (split && audio.Length >= 24 * 3200 && quiet >= 26)) Flush();
+                if (voiced)
+                {
+                    if (++speechRun >= 4) hasSpeech = true;
+                }
+                else if (silent)
+                {
+                    speechRun = 0;
+                }
+
+                // Only cut on natural pause (>= 640ms) once meaningful speech exists; drop pure trailing silence/click segments.
+                if (audio.Length >= 22 * 32000 || (split && hasSpeech && audio.Length >= 28 * 3200 && quiet >= 32))
+                    Flush();
             }
         }
         internal void Flush()
         {
-            if (audio.Length > 0)
+            if (hasSpeech && audio.Length > 0)
             {
                 if (audio.Length < 8000) audio.SetLength(8000);
                 var segment = audio.ToArray();
@@ -370,9 +388,11 @@ internal sealed partial class ImeHostApp
                     throw new VoiceError("识别处理过慢，请稍后重试");
                 }
             }
-            Array.Clear(audio.GetBuffer(),0,(int)audio.Length);
+            Array.Clear(audio.GetBuffer(), 0, (int)audio.Length);
             audio.SetLength(0);
             quiet = 0;
+            speechRun = 0;
+            hasSpeech = false;
         }
         public void Dispose() { Array.Clear(audio.GetBuffer()); audio.Dispose(); }
     }
